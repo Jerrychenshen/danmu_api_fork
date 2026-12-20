@@ -9,6 +9,35 @@ import { normalizePlatformGroup } from './platform-util.js';
 // 通用工具方法
 // =====================
 
+const SOURCE_SUFFIX_PATTERN = /(?<![A-Za-z])from\s+(?:360|vod|tmdb|douban|tencent|youku|iqiyi|imgo|bilibili1?|migu|renren|hanjutv|sohu|leshi|xigua|maiduidui|aiyifan|hongguo|dandan|bahamut|animeko|lanerc|5dm|custom|local)\s*$/i;
+const SPECIAL_SEASON_SUFFIX_PATTERN = /(?:特别篇|特別篇|番外篇?|(?<![A-Za-z])(?:OVA|OAD|SP|Specials?))\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])?$/i;
+const SPECIAL_SEASON_LABEL_PATTERN = /^(?:(?:OVA|OAD|SP|Specials?)(?:动画|篇)?|特别篇|特別篇|番外篇?)\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])?$/i;
+
+function hasSpecialSeasonLabel(text) {
+  for (const match of String(text || '').matchAll(/【([^】]+)】/g)) {
+    if (SPECIAL_SEASON_LABEL_PATTERN.test(match[1].trim())) return true;
+  }
+  return false;
+}
+
+function stripSeasonMarkerDecorations(text) {
+  let value = String(text || '').trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const next = value
+      .replace(/【[^】]*】\s*from\s+\S+\s*$/i, '')
+      .replace(SOURCE_SUFFIX_PATTERN, '')
+      .replace(/\s*【[^】]*】\s*$/g, '')
+      .replace(/\s*[（(]\s*(?:(?:19|20)\d{2}|N\/A)\s*[)）]\s*$/i, '');
+    if (next !== value) {
+      value = next.trim();
+      changed = true;
+    }
+  }
+  return value;
+}
+
 // 打印数据前200个字符
 export function printFirst200Chars(data) {
   let dataToPrint;
@@ -44,6 +73,127 @@ export const extractAnimeTitle = (str) => str.split('(')[0].trim();
 export function extractYear(animeTitle) {
   const match = animeTitle.match(/\((\d{4})\)/);
   return match ? parseInt(match[1]) : null;
+}
+
+// 语言版本词表：中文配音分组、字幕标识与日文音轨标识，bangumi-data 站点分发与标题标注共用同一份定义
+export const LANG_CN_MANDARIN = '普通[话話]|[国國][语語]|中文配音|中配|中文';
+export const LANG_CN_CANTONESE = '[粤粵][语語]配音|[粤粵]配|[粤粵][语語]';
+export const LANG_CN_TAIWANESE = '[台臺]配|[台臺][语語]';
+export const LANG_CN_HONGKONG = '港配|港[语語]';
+export const LANG_CN_SUBTITLE = '字幕|助[听聽]';
+export const LANG_JP_SOURCE = '日[语語]|日配|原版|原[声聲]';
+
+// 日文配音版本标识：不含原始音轨
+const LANG_JP_DUB = '日[语語]配音|日配';
+
+// 完整版本标识正则：含字幕、助听与裸「日语/中文」等词，用于识别站点配音版本名
+export const LANGUAGE_VERSION_REGEX = new RegExp(
+  `(?:${LANG_CN_MANDARIN}|${LANG_CN_CANTONESE}|${LANG_CN_TAIWANESE}|${LANG_CN_HONGKONG}|${LANG_CN_SUBTITLE}|${LANG_JP_SOURCE})(?:版)?`
+);
+
+// 标题标注专用词表：只收明确版本词，避免剧情标题里的「日语」「国语」等普通词被误判为版本
+const DUB_VERSION_LABEL_PATTERN = /(普通[话話]|[国國][语語](?:版|配音)|中文配音|中配(?:版)?|[粤粵][语語](?:版|配音)|[粤粵]配|[台臺][语語](?:版|配音)|[台臺]配|港配|港[语語](?:版|配音)|日[语語](?:配音|版)|日配|原版|原[声聲])/;
+
+// 提取标题中的配音版本标识（如「中配」「普通话」「日语版」），未标注时返回 null
+export function extractDubVersionLabel(title) {
+  const match = String(title || '').match(DUB_VERSION_LABEL_PATTERN);
+  return match ? match[0] : null;
+}
+
+// 平台报文标注了配音版本而标题未标注时，把标注补进标题；两处均已标注或平台未标注时保持原样
+export function withDubVersionLabel(title, platformText) {
+  const current = extractDubVersionLabel(title);
+  const platform = extractDubVersionLabel(platformText);
+  if (current || !platform) return title;
+  return `${String(title || '').trim()}（${platform}）`;
+}
+
+// 去掉标题中的配音版本标注，保留其余文字；未标注时原样返回
+export function stripDubVersionLabel(title) {
+  const text = String(title || '');
+  const label = extractDubVersionLabel(text);
+  if (!label) return text.trim();
+  return text.replace(label, '').replace(/[（(]\s*[)）]/g, '').replace(/\s{2,}/g, ' ').trim();
+}
+
+// 配音版本标识及其正则：合并判定按语言归一，普通话与国语同为国语，港配与粤语同为粤语
+const LANG_DUB_LABELS = [
+  { label: '国语', source: LANG_CN_MANDARIN },
+  { label: '粤语', source: `${LANG_CN_CANTONESE}|${LANG_CN_HONGKONG}` },
+  { label: '台配', source: LANG_CN_TAIWANESE },
+  { label: '日语', source: LANG_JP_DUB },
+].map(({ label, source }) => ({ label, regex: new RegExp(source) }));
+
+/**
+ * 配音版本标识的归一名称，供源合并的版本隔离使用（合并未配置时不参与流程）
+ * @param {string} title - 条目标题
+ * @returns {string|null} 国语 / 粤语 / 台配 / 日语，无配音标识时为 null
+ */
+export function getDubVersionLabel(title) {
+  const text = String(title || '');
+  for (const { label, regex } of LANG_DUB_LABELS) {
+    if (regex.test(text)) return label;
+  }
+  return null;
+}
+
+// 展示名称：版本标识统一加「版」后缀
+const DUB_DISPLAY_LABELS = { 国语: '国语版', 粤语: '粤语版', 台配: '台配版', 日语: '日语版' };
+
+// 原始音轨标识：只去掉标识，不追加版本名
+const DUB_SOURCE_PATTERN = /原版|原[声聲]/;
+
+// 版本标识的书写形态词表：由语言词表组合，覆盖中配、国配、粤配、台配、日配与原始音轨
+const DUB_LABEL_TERMS = `(?:${LANG_CN_MANDARIN}|[国國]配|${LANG_CN_CANTONESE}|${LANG_CN_HONGKONG}|${LANG_CN_TAIWANESE}|${LANG_JP_DUB}|日[语語]|原版|原[声聲])`;
+
+// 括号内整体为版本标识（（中配）、（粤语版）、[日语版]），括号内有其它文字时不处理
+const DUB_LABEL_ENCLOSED = new RegExp(`[（(\\[]\\s*(${DUB_LABEL_TERMS})(?:版|配音)?\\s*[）)\\]]`, 'g');
+
+// 标题末尾空格后的版本标识，版本后允许跟地区括号（「 粤配版（港澳台）」）
+const DUB_LABEL_TRAILING = new RegExp(`\\s+(${DUB_LABEL_TERMS})(?:版|配音)?((?:（[^）]*）|\\([^)]*\\))?)$`);
+
+/**
+ * 把标题中的配音版本标识统一为全角括号加「版」后缀（如「（国语版）」）
+ * 只处理括号内整体为版本标识或标题末尾空格后的标识，原始音轨只去掉标识不追加；
+ * 正文中的同名文字不改写，重复调用结果不变
+ * @param {string} title - 条目标题
+ * @returns {string} 统一格式的标题
+ */
+export function formatDubVersionTitle(title) {
+  const text = String(title || '');
+  let label = null;
+
+  const identify = candidate => {
+    const dub = getDubVersionLabel(candidate);
+    if (dub) return dub;
+    // 「国配」是国语配音的简称，与中配同为国语
+    if (/[国國]配/.test(candidate)) return '国语';
+    // 「日语版」「日语」是语言标识：日番是原始音轨，美国电影的「日语」是日语配音，展示上都归为日语
+    if (/日[语語]/.test(candidate)) return '日语';
+    return DUB_SOURCE_PATTERN.test(candidate) ? '原声' : null;
+  };
+
+  let cleaned = text.replace(DUB_LABEL_ENCLOSED, match => {
+    const inner = match.replace(/^[（(\\[]/, '').replace(/[）)\\]]$/, '');
+    const found = identify(inner);
+    if (!found) return match;
+    label = label || found;
+    return '';
+  });
+  cleaned = cleaned.replace(/[（(]\s*[)）]/g, '').replace(/\s{2,}/g, ' ').trim();
+
+  const trailing = cleaned.match(DUB_LABEL_TRAILING);
+  if (trailing) {
+    const found = identify(trailing[1]);
+    if (found) {
+      label = label || found;
+      cleaned = cleaned.replace(DUB_LABEL_TRAILING, trailing[2] || '').trim();
+    }
+  }
+
+  if (!label) return text;
+  if (label === '原声') return cleaned;
+  return `${cleaned}（${DUB_DISPLAY_LABELS[label] || label}）`;
 }
 
 export function convertChineseNumber(chineseNumber) {
@@ -187,6 +337,10 @@ export function stripNonTitleChars(str) {
   return String(str).replace(/[^\u4e00-\u9fa5\u3400-\u4DBF\u{20000}-\u{2EE5F}\u{30000}-\u{323AF}\u3040-\u30ff\uFF65-\uFF9F\uAC00-\uD7AFa-zA-Z0-9\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\u2160-\u217F\u0400-\u04FF\u00C0-\u024F\u0370-\u03FF]/gu, '');
 }
 
+// 归一化结果缓存：标题在搜索、匹配、合并链路中反复归一化，繁转简转换开销大，同输入直接复用
+const titleNormalizeCache = new Map();
+const TITLE_NORMALIZE_CACHE_MAX = 2000;
+
 /**
  * 标题比对归一化：繁转简后再剔除非文字字符，使同一标题的繁简与格式差异不参与比对
  * @param {string} str - 输入字符串
@@ -194,16 +348,26 @@ export function stripNonTitleChars(str) {
  */
 export function normalizeTitleForMatch(str) {
   if (!str) return '';
-  return stripNonTitleChars(simplized(String(str)));
+  const key = String(str);
+  const cached = titleNormalizeCache.get(key);
+  if (cached !== undefined) return cached;
+  const normalized = stripNonTitleChars(simplized(key));
+  if (titleNormalizeCache.size >= TITLE_NORMALIZE_CACHE_MAX) {
+    // 超限时清空重来，避免维护完整的 LRU 结构
+    titleNormalizeCache.clear();
+  }
+  titleNormalizeCache.set(key, normalized);
+  return normalized;
 }
 
 /**
  * 严格标题匹配函数
  * @param {string} title - 动漫标题
  * @param {string} query - 搜索关键词
+ * @param {number|null} parsedSeason - 请求中解析出的季度
  * @returns {boolean} 是否匹配
  */
-export function strictTitleMatch(title, query) {
+export function strictTitleMatch(title, query, parsedSeason = null) {
   if (!title || !query) return false;
 
   // 剧名杂音清理：移除画质/配音/版本等杂音词，避免阻塞匹配
@@ -213,15 +377,30 @@ export function strictTitleMatch(title, query) {
 
   const t = normalizeTitleForMatch(cleanTitle);
   const q = normalizeTitleForMatch(cleanQuery);
+  const candidateSeason = getExplicitSeasonNumber(cleanTitle);
+  // Season 00 只能匹配明确的特别篇标识；普通同名标题按第一季处理。
+  if (parsedSeason !== null && Number(parsedSeason) === 0 && candidateSeason !== 0) return false;
+
+  // 请求季号与标题明确写出的季号必须一致，即使是完整标题也不能绕过
+  if (parsedSeason !== null && candidateSeason !== null && Number(candidateSeason) !== Number(parsedSeason)) return false;
 
   // 完全匹配
   if (t === q) return true;
 
+  if (candidateSeason === 0) {
+    const specialBase = stripSeasonMarkerDecorations(cleanTitle)
+      .replace(SPECIAL_SEASON_SUFFIX_PATTERN, '')
+      .trim();
+    const queryBase = extractSeasonNumberFromAnimeTitle(cleanQuery).baseTitle || cleanQuery;
+    if (normalizeTitleForMatch(specialBase) === normalizeTitleForMatch(queryBase)) return true;
+  }
+
   // 标题以搜索词开头，且后面为季号或有效关键词时，允许严格匹配通过
   if (t.startsWith(q) && t.length > q.length) {
     const suffix = t.substring(q.length);
-    const seasonPattern = /^(?:[\dⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|[sS]\d+|Season\s*\d+|Part\s*\d+|第\d+|[第]?\s*[零一二三四五六七八九十]+\s*[季期部]|年番|合集|部(?!分)|部分|篇|剧场|完结|最终)/;
+    const seasonPattern = /^(?:[\dⅡⅢⅣⅤⅥⅦⅧⅨⅩⅰⅱⅲⅳⅴⅵⅶⅷⅸⅹ]|s\d+|Season\s*\d+|Part\s*\d+|第\d+|[第]?\s*[零一二三四五六七八九十]+\s*[季期部]|年番|合集|部(?!分)|部分|篇|剧场|完结|最终)/i;
     if (seasonPattern.test(suffix)) return true;
+    if (/^(?:特别篇|特別篇|番外篇?|OVA|OAD|SP|Specials?)$/i.test(suffix)) return true;
   }
 
   return false;
@@ -242,7 +421,20 @@ export function getExplicitSeasonNumber(text) {
       return convertChineseNumber(numStr); 
     }
   }
+
+  // Emby/Jellyfin 将特别篇保存为 Season 00；源站标题未必写 S00，
+  // 因此把常见特别篇后缀统一归入第 0 季。
+  if (hasSpecialSeasonLabel(text) || SPECIAL_SEASON_SUFFIX_PATTERN.test(stripSeasonMarkerDecorations(text))) {
+    return 0;
+  }
   return null;
+}
+
+export function extractSeasonZeroBaseTitle(text) {
+  const baseTitle = extractSeasonNumberFromAnimeTitle(text).baseTitle || text;
+  return normalizeTitleForMatch(
+    stripSeasonMarkerDecorations(baseTitle).replace(SPECIAL_SEASON_SUFFIX_PATTERN, '').trim()
+  );
 }
 
 /**
@@ -282,7 +474,7 @@ export function titleMatches(title, query, parsedSeason = null, forceNonStrict =
 
   // 策略1：严格模式仅允许头部或完全匹配（forceNonStrict 为 true 时跳过，用于偏好记录等场景）
   if (strictMode) {
-    const matched = strictTitleMatch(titleText, queryText);
+    const matched = strictTitleMatch(titleText, queryText, parsedSeason);
     return finish(matched, matched ? '严格匹配：完全相等或搜索词开头加季号' : '严格匹配：标题不以搜索词开头');
   }
 
@@ -297,6 +489,9 @@ export function titleMatches(title, query, parsedSeason = null, forceNonStrict =
 
   // 季度特征提取：提前提取季数以支撑策略2的去季包含匹配
   const querySeason = parsedSeason !== null ? parsedSeason : getExplicitSeasonNumber(queryText);
+  const seasonZeroQueryBase = querySeason === 0
+    ? normalizeTitleForMatch(extractSeasonZeroBaseTitle(queryText)).toLowerCase()
+    : '';
 
   // 查询词含季号时，将去季后的干净查询词加入候选池
   // 避免如"间谍过家家 第一季"因"第一季"三字不存在于源标题而导致包含匹配失败
@@ -327,6 +522,14 @@ export function titleMatches(title, query, parsedSeason = null, forceNonStrict =
     } else if (querySeason === 1) {
       // 搜索第1季时，拦截明确标明为其他季度(如第2季、第3季)的结果
       if (titleSeason !== null && titleSeason !== 1) return finish(false, `季度校验：标题 S${titleSeason} 与查询 S1 不一致`);
+    } else if (querySeason === 0) {
+      // 第 0 季只接受明确标记为特别篇的结果，不能让无季号的第一季混入。
+      if (titleSeason !== 0) return finish(false, '季度校验：仅接受明确标记为特别篇的候选');
+      const titleBase = normalizeTitleForMatch(extractSeasonZeroBaseTitle(titleText)).toLowerCase();
+      if (seasonZeroQueryBase && titleBase === seasonZeroQueryBase) {
+        return finish(true, '季度校验：S00 基础剧名匹配');
+      }
+      return finish(false, '季度校验：S00 基础剧名不一致');
     }
   }
 
@@ -434,7 +637,18 @@ export function extractSeasonNumberFromAnimeTitle(animeTitle) {
     };
   }
 
-  // 4) 尾部阿拉伯数字（如"某某 2" 或 "某某2"，但不超过2位）
+  // 4) 特别篇/番外/OVA/OAD/SP/Special：统一映射为 Emby 的第 0 季。
+  const seasonMarkerText = stripSeasonMarkerDecorations(rawTitleWithoutYear);
+  const specialMatch = seasonMarkerText.match(SPECIAL_SEASON_SUFFIX_PATTERN);
+  if (specialMatch || hasSpecialSeasonLabel(animeTitle)) {
+    return {
+      season: 0,
+      baseTitle: stripNonTitleChars(seasonMarkerText.replace(SPECIAL_SEASON_SUFFIX_PATTERN, '').trim()),
+      fullTitle: titleWithoutYear,
+    };
+  }
+
+  // 5) 尾部阿拉伯数字（如"某某 2" 或 "某某2"，但不超过2位）
   const trailingNumber = titleWithoutYear.match(/(?:^|\s|[^\d])(\d{1,2})$/);
   if (trailingNumber) {
     const season = parseInt(trailingNumber[1], 10);
@@ -490,7 +704,9 @@ export function extractEpisodeNumberFromTitle(episodeTitle, ordinalOnly = false)
   }
 
   // 匹配格式：01、1（纯数字，通常在标题开头或结尾）
-  const numberMatch = episodeTitle.match(/(?:^|\s)(\d+)(?:\s|$)/);
+  // 同时兼容“剧名_32”“剧名.32”“剧名-32”等站点常见命名。
+  // 负向后行断言避免把 “Show.5.1”“2024-01” 这类版本号/日期的尾段当成集号。
+  const numberMatch = episodeTitle.match(/(?:^|[\s._-])(?<!\d[._-])(\d+)(?:\s|$)/);
   if (numberMatch) {
     return parseInt(numberMatch[1], 10);
   }

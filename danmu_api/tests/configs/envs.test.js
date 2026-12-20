@@ -177,6 +177,23 @@ test('parseRawEnvText 行内 # 与非字符串输入', () => {
   }
 });
 
+test('parseRawEnvText 还原多行值的 JSON 转义并保持单行引号值原样', () => {
+  const multiline = 'line1\nline2';
+  const escaped = Envs.parseRawEnvText(`AI_MATCH_PROMPT=${JSON.stringify(multiline)}`);
+  assert.strictEqual(escaped.AI_MATCH_PROMPT, multiline, 'JSON 转义的换行在读回时还原');
+
+  // 写入端对含换行值统一 LF 后再 JSON 转义；CRLF 转义形态读回同样还原
+  assert.strictEqual(
+    Envs.parseRawEnvText('AI_MATCH_PROMPT="line1\\r\\nline2"').AI_MATCH_PROMPT,
+    'line1\r\nline2'
+  );
+
+  // 单行双引号值保持去引号原文（含转义引号形态），与上游 slice 语义一致
+  assert.strictEqual(Envs.parseRawEnvText('K="say \\"hi\\""').K, 'say \\"hi\\"');
+  assert.strictEqual(Envs.parseRawEnvText('K="123"').K, '123', 'JSON 数字串不还原为非字符串');
+  assert.strictEqual(Envs.parseRawEnvText('K="line1\\nline2 plus"').K, 'line1\nline2 plus');
+});
+
 test('Envs.get 类型转换、非法数字报错、默认值回退与记账', () => {
   const saved = snapshotProcessEnv();
   try {
@@ -548,7 +565,7 @@ test('resolveTitleNoiseFilter 默认/覆盖/非法回退/显式空值禁用', ()
   try {
     initEnvs({});
     const byDefault = Envs.resolveTitleNoiseFilter();
-    const defaultPattern = String.raw`[（(\[［](?:臻彩|真彩|高清|标清|超清|国配|中配|日配|粤语|原声|台配|无修|未删减|完整版|日语版|国语版|英语版|中字|字幕|助听|原版)[\])）］]`;
+    const defaultPattern = String.raw`[（(\[［](?:臻彩|真彩|高清|标清|超清|无修|未删减|完整版|中字|字幕|助听|国配|中配|日配|粤配|港配|台配(?:版)?|台语|普通话|国语(?:版|配音)?|粤语(?:版|配音)?|日语(?:版|配音)|英语版|原声|原版)[\])）］]`;
     assert.strictEqual(byDefault.source, defaultPattern);
     assert.strictEqual(byDefault.flags, 'gi');
     // 未设置时 accessedEnvVars 记录内置默认规则（与返回的正则同源）
@@ -702,10 +719,8 @@ test('resolveIpBlacklist 精确/CIDR/斜杠正则/字面量转义', () => {
     assert.strictEqual(rules[3].value.flags, 'i');
     assert.strictEqual(rules[3].value.test('10.0.1.5'), true);
     assert.strictEqual(rules[3].value.test('110.0.1.5'), false);
-    assert.deepStrictEqual(
-      Envs.accessedEnvVars.get('IP_BLACKLIST'),
-      ['10.0.0.1', '2001:db8::/64', '1.2.3.4/99', '/^10\\.0\\./i']
-    );
+    // 配置预览只保留掩码，不暴露被屏蔽的地址段明细
+    assert.match(String(Envs.accessedEnvVars.get('IP_BLACKLIST')), /^\*+$/);
 
     initEnvs({ IP_BLACKLIST: '10.0.0.0/8;192.168.1.1\n\n1.2.3.4/24' });
     assert.deepStrictEqual(Envs.resolveIpBlacklist(), [

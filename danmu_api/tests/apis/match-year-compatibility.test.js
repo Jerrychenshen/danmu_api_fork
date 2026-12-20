@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { extractTitleSeasonEpisode, matchAnime } from '../../apis/dandan-api.js';
 import { Globals } from '../../configs/globals.js';
 import TencentSource from '../../sources/tencent.js';
@@ -9,6 +12,7 @@ import { getLastSearch, setPreferForTitle } from '../../utils/cache-util.js';
 import { addFavorite } from '../../utils/favorite-util.js';
 import { createTrace, finishTrace, runWithTrace, useAsyncLocalStorage } from '../../utils/pipeline-trace.js';
 import { createFavoriteAnime, favoriteSearchResult, resetFavoriteState } from '../helpers/favorites.js';
+import { mockPublicDns } from '../helpers/context.js';
 
 function candidate(title = '测试剧 第三季(2024)【TV】from tencent', id = 935750, labels = ['【qq】第1集', '【qq】第2集', '【qq】第3集']) {
   const anime = createFavoriteAnime(title, labels.length, id);
@@ -411,5 +415,639 @@ test('首播年份兼容仅在原匹配失败后严格补偿目标季集（离�
     assert.equal(getLastSearch('year-compatibility').episodeId, anime.links[0].id);
     assert.deepEqual(searchCalls, []);
     assert.equal(aiCalls, 0);
+  });
+});
+
+test('recovery preserves ordinary matches, priorities and request state', async suite => {
+  const originalDirectory = process.cwd();
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'danmu-recovery-'));
+  await fs.mkdir(path.join(directory, '.cache'));
+  process.chdir(directory);
+  const { rezeroBangumiData } = await import('../helpers/context.js');
+  await fs.writeFile(path.join(directory, '.cache/bangumi-data-cache.json'), JSON.stringify(rezeroBangumiData()));
+  suite.after(async () => { process.chdir(originalDirectory); await fs.rm(directory, { recursive: true, force: true }); });
+  const { Globals } = await import('../../configs/globals.js');
+  const { matchAnime, getComment } = await import('../../apis/dandan-api.js');
+  const { getSourceByKey } = await import('../../sources/registry.js');
+  const { initBangumiData, clearBangumiDataCache } = await import('../../utils/bangumi-data-util.js');
+  const { setPreferForTitle, getLastSearch, setSearchCache } = await import('../../utils/cache-util.js');
+  const { addFavorite } = await import('../../utils/favorite-util.js');
+  const { httpGet } = await import('../../utils/http-util.js');
+  const { default: AIClient } = await import('../../utils/ai-util.js');
+  const title = 'Re：从零开始的异世界生活';
+  const source = getSourceByKey('tencent');
+  let catalog = [];
+  let provider;
+  let searchPayload = [{}];
+  let aiIndex = null;
+  let commentState = new Map();
+  let beforeComments;
+  let calls;
+  suite.mock.method(globalThis, 'fetch', async input => {
+    calls.http++;
+    if (String(input).includes('network-error')) throw new Error('network failure');
+    return new Response('{}');
+  });
+  mockPublicDns(suite);
+  suite.mock.method(source, 'search', async query => { calls.search.push(query); return searchPayload; });
+  suite.mock.method(source, 'handleAnimes', async (_data, _query, animes, details, season) => {
+    calls.details.push(season);
+    for (const anime of provider ? provider(season) : catalog) {
+      animes.push(anime);
+      details.set(String(anime.animeId), anime);
+    }
+  });
+  suite.mock.method(AIClient.prototype, 'ask', async () => { calls.ai++; return JSON.stringify({ animeIndex: aiIndex }); });
+  for (const key of ['tencent', 'youku', 'iqiyi']) {
+    suite.mock.method(getSourceByKey(key), 'getComments', async url => {
+      calls.comments.push(url);
+      if (beforeComments) await beforeComments();
+      const state = commentState.get(key) || 'available';
+      try { await httpGet(`https://fixture.invalid/${state === 'failed' ? 'network-error' : 'comments'}`); } catch { return []; }
+      return state === 'empty' ? [] : [{ p: '1,1,16777215,test', m: url }];
+    });
+  }
+  suite.mock.method(getSourceByKey('other'), 'getComments', async () => []);
+  const makeAnime = (name, season, start = 1, count = 24, sourceKey = 'tencent', id = 990031) => {
+    const platforms = { tencent: ['qq', 'v.qq.com'], youku: ['youku', 'v.youku.com'], iqiyi: ['qiyi', 'www.iqiyi.com'] };
+    const [platform, host] = platforms[sourceKey];
+    const years = { 1: '2016-04-03', 2: '2020-07-08', 3: '2024-10-02', 4: '2026-04-08' };
+    return { animeId: id, bangumiId: String(id), animeTitle: name, type: 'tvseries', source: sourceKey, startDate: years[season], episodeCount: count,
+      links: Array.from({ length: count }, (_, index) => ({ id: id * 1000 + index, title: `【${platform}】 第${start + index}集`, url: `https://${host}/fixture/s${season}e${start + index}.html?id=${id}` })) };
+  };
+  const reset = async (env = {}) => {
+    Globals.init({ LOG_LEVEL: 'error', USE_BANGUMI_DATA: 'true', TMDB_API_KEY: '', TITLE_TO_CHINESE: 'false', REMEMBER_LAST_SELECT: 'true', COMMENT_CACHE_MIN_COUNT: '0', PLATFORM_ORDER: '', TITLE_MAPPING_TABLE: '', AUTO_MATCH_MAPPING_TABLE: '', ...env });
+    Globals.deployPlatform = 'node';
+    Globals.envs.sourceOrderArr = ['tencent'];
+    Globals.aiValid = false;
+    Globals.animes = []; Globals.episodeIds = []; Globals.episodeNum = 10001;
+    Globals.searchCache = new Map(); Globals.commentCache = new Map(); Globals.favoriteCache = new Map(); Globals.lastSelectMap = new Map();
+    Globals.localCacheValid = false; Globals.redisValid = false; Globals.localRedisValid = false;
+    provider = null; aiIndex = null; commentState = new Map(); beforeComments = null; searchPayload = [{}];
+    calls = { search: [], details: [], comments: [], ai: 0, http: 0 };
+    await initBangumiData('node', true);
+  };
+  const run = async (fileName, client = 'recovery-client') => {
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName }) });
+    return (await matchAnime(new URL(request.url), request, client)).json();
+  };
+
+  await suite.test('300 deterministic direct-match cases retain responses and call counts with Bangumi Data enabled', async () => {
+    for (let index = 0; index < 300; index++) {
+      const season = index % 2 ? 4 : 1;
+      const episode = index % 12 + 1;
+      const name = season === 1 ? title : `${title} 第四季`;
+      catalog = [makeAnime(name, season)];
+      if (index % 3 === 0) catalog[0].links.forEach((link, ordinal) => { link.title = `【qq】剧情标题${String.fromCharCode(0x4e00 + ordinal)}`; });
+      const env = { PLATFORM_ORDER: index % 5 === 0 ? 'qq' : '' };
+      await reset({ ...env, USE_BANGUMI_DATA: 'false' });
+      const baseline = await run(`${title} S${season}E${episode}`);
+      const baselineCalls = structuredClone(calls);
+      await reset(env);
+      const actual = await run(`${title} S${season}E${episode}`);
+      assert.deepEqual(actual, baseline, `case=${index}`);
+      assert.deepEqual(calls, baselineCalls, `calls case=${index}`);
+      assert.equal(actual.isMatched, true);
+      assert.equal(calls.comments.length, 0);
+    }
+  });
+
+  await suite.test('full-series direct numbering and AI successful selections are not probed', async () => {
+    await reset(); catalog = [makeAnime(title, 1, 1, 90)];
+    assert.match((await run(`${title} S1E84`)).matches[0].episodeTitle, /第84集/);
+    assert.equal(calls.comments.length, 0);
+    await reset(); catalog = [makeAnime(`${title} 第四季`, 4)];
+    Globals.aiValid = true; aiIndex = 0;
+    assert.equal((await run(`${title} S4E18`)).isMatched, true);
+    assert.equal(calls.ai, 1); assert.equal(calls.comments.length, 0);
+  });
+
+  await suite.test('real Re:Zero fixture maps S1E84 to S4E18 and ignores spinoffs', async () => {
+    await reset();
+    catalog = [
+      makeAnime(`${title} 休息时间 第四季`, 4, 1, 24, 'tencent', 990041),
+      makeAnime(`${title} 第四季 Part 2`, 4, 1, 24, 'tencent', 990042),
+      makeAnime(`${title} 第四季`, 4)
+    ];
+    const result = await run(`${title} S1E84`);
+    assert.equal(result.isMatched, true);
+    assert.equal(result.matches[0].animeId, 990031);
+    assert.match(result.matches[0].episodeTitle, /第18集/);
+    const comments = await (await getComment(`/api/v2/comment/${result.matches[0].episodeId}`, 'json', false, 'recovery-client')).json();
+    assert.equal(comments.comments.length, 1);
+  });
+
+  await suite.test('explicit mappings, title mappings, manual selections and favorites stay on the old path', async () => {
+    catalog = [makeAnime(`${title} 第四季`, 4)];
+    await reset({ AUTO_MATCH_MAPPING_TABLE: `${title} S1E84 -> ${title} S4E18` });
+    assert.match((await run(`${title} S1E84`)).matches[0].episodeTitle, /第18集/);
+    assert.equal(calls.comments.length, 0);
+    await reset({ TITLE_MAPPING_TABLE: `别名->${title}` });
+    assert.equal((await run('别名 S4E18')).isMatched, true);
+    assert.equal(calls.comments.length, 0);
+    await reset();
+    setPreferForTitle(title, catalog[0].animeId, 'tencent', 1, '84:【qq】 第18集');
+    await run(`${title} S1E84`);
+    assert.equal(calls.comments.length, 0);
+    await reset();
+    addFavorite(`${title}_S1`, catalog.map(({ links, ...anime }) => anime), catalog);
+    const before = JSON.stringify([...Globals.favoriteCache]);
+    await run(`${title} S1E84`);
+    // 收藏命中不触发目标季补搜；未直接匹配时允许对目标集做一次弹幕校验以纠正跨季集号
+    assert.deepEqual(calls.search, []);
+    assert.equal(calls.comments.length, 1);
+    assert.match(calls.comments[0], /s4e18\.html/);
+    assert.equal(JSON.stringify([...Globals.favoriteCache]), before);
+  });
+
+  await suite.test('empty first source follows platform priority rather than candidate order', async () => {
+    await reset({ PLATFORM_ORDER: 'qq,qiyi,youku' });
+    catalog = [makeAnime(`${title} 第四季`, 4), makeAnime(`${title} 第四季`, 4, 1, 24, 'youku', 990032), makeAnime(`${title} 第四季`, 4, 1, 24, 'iqiyi', 990033)];
+    commentState.set('tencent', 'empty');
+    const result = await run(`${title} S1E84`);
+    assert.equal(result.matches[0].animeId, 990033);
+    assert.equal(calls.comments.length, 2);
+    assert.match(calls.comments[1], /iqiyi/);
+    assert.equal(Globals.lastSelectMap.get(title)?.explicitBySeason, undefined);
+    assert.equal(getLastSearch('recovery-client').season, 1);
+    assert.equal(getLastSearch('recovery-client').episode, 84);
+  });
+
+  await suite.test('swallowed network failure is unknown, all confirmed-empty sources are unmatched', async () => {
+    await reset(); catalog = [makeAnime(`${title} 第四季`, 4)];
+    commentState.set('tencent', 'failed');
+    assert.match((await run(`${title} S1E84`)).matches[0].episodeTitle, /第18集/);
+    await reset(); commentState.set('tencent', 'empty');
+    assert.equal((await run(`${title} S1E84`)).isMatched, false);
+  });
+
+  await suite.test('season-scoped cumulative numbers recover without changing the original request', async () => {
+    await reset(); catalog = [makeAnime(`${title} 第四季`, 4, 67, 24)];
+    const result = await run(`${title} S1E84`);
+    assert.match(result.matches[0].episodeTitle, /第84集/);
+    assert.equal(getLastSearch('recovery-client').episode, 84);
+  });
+
+  await suite.test('at most one additional target-season search and no cross-season cache write', async () => {
+    await reset();
+    provider = season => season === 4 ? [makeAnime(`${title} 第四季`, 4)] : [];
+    const result = await run(`${title} S1E84`);
+    assert.equal(result.isMatched, true);
+    assert.deepEqual(calls.details, [1, 4]);
+    assert.equal(Globals.searchCache.has(`${title}_S1`), false);
+    assert.equal(Globals.searchCache.has(`${title}_S4`), true);
+    const before = structuredClone(calls);
+    assert.deepEqual(await run(`${title} S1E84`, 'repeat-client'), result);
+    assert.deepEqual(calls, before);
+    assert.equal(getLastSearch('repeat-client').season, 1);
+    assert.equal(getLastSearch('repeat-client').episode, 84);
+    assert.match((await run(`${title} S1E85`)).matches[0].episodeTitle, /第19集/);
+    assert.deepEqual(calls.details, [1, 4, 1], 'the next episode reuses the verified target-season catalog');
+    assert.equal(calls.comments.length, 2);
+  });
+
+  await suite.test('cross-season capacity sums only seasons up to the query season', async () => {
+    // 同季存在指向更高季的条目时，第一季按自身 24 集顺延，目标集落在第二季第 2 集
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    catalog = [
+      makeAnime(title, 1, 1, 24, 'tencent', 990051),
+      makeAnime(`${title} 第二季`, 2, 1, 24, 'tencent', 990052),
+      makeAnime(`${title} 第三季`, 3, 1, 12, 'tencent', 990053)
+    ];
+    const result = await run(`${title} S1E26`);
+    assert.equal(result.isMatched, true);
+    assert.equal(result.matches[0].animeId, 990052);
+    assert.match(result.matches[0].episodeTitle, /第2集/);
+  });
+
+  await suite.test('a single-episode movie entry does not occupy the TV season slot', async () => {
+    // 同季同时存在单集剧场版与 TV 系列时，顺延按集数更多的 TV 系列计算
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    catalog = [
+      makeAnime(`${title} 剧场版(2025)`, 1, 1, 1, 'tencent', 990061),
+      makeAnime(title, 1, 1, 24, 'tencent', 990062),
+      makeAnime(`${title} 第二季`, 2, 1, 12, 'tencent', 990063)
+    ];
+    const result = await run(`${title} S1E26`);
+    assert.equal(result.isMatched, true);
+    assert.equal(result.matches[0].animeId, 990063);
+    assert.match(result.matches[0].episodeTitle, /第2集/);
+  });
+
+  await suite.test('cross-season extension derives the target season only from related results', async () => {
+    // 无关条目的高季号不影响顺延结果，且不为无关季额外拉取详情
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    catalog = [
+      makeAnime(title, 1, 1, 24, 'tencent', 990071),
+      makeAnime(`${title} 第二季`, 2, 1, 12, 'tencent', 990072),
+      makeAnime('无关作品 第五季', 1, 1, 12, 'tencent', 990073)
+    ];
+    const result = await run(`${title} S1E26`);
+    assert.equal(result.isMatched, true);
+    assert.equal(result.matches[0].animeId, 990072);
+    assert.match(result.matches[0].episodeTitle, /第2集/);
+    assert.ok(calls.details.length <= 2, `跨季不应因无关条目反复拉取详情，实际 ${JSON.stringify(calls.details)}`);
+  });
+
+  await suite.test('a zero-score platform hit does not block PLATFORM_ORDER progression', async () => {
+    // 首个命中标题但集标签不属于偏好平台的番剧得分 0，应视作该平台无源并顺延到下一平台
+    await reset({ USE_BANGUMI_DATA: 'false', PLATFORM_ORDER: 'qiyi' });
+    catalog = [
+      makeAnime(title, 1, 1, 12, 'tencent', 990081),
+      makeAnime(title, 1, 1, 12, 'iqiyi', 990082)
+    ];
+    const result = await run(`${title} S1E01`);
+    assert.equal(result.isMatched, true);
+    assert.equal(result.matches[0].animeId, 990082, '偏好平台 qiyi 应命中 iqiyi 条目，而非先到先得的 tencent 条目');
+  });
+
+  await suite.test('cross-season spillover exposes each season capacity and the hit season', async () => {
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    catalog = [
+      makeAnime(title, 1, 1, 12, 'tencent', 990091),
+      makeAnime(`${title} 第二季`, 2, 1, 12, 'tencent', 990092)
+    ];
+    // 该套用例的 run 不产出流水线追踪，这里单独建立追踪以断言顺延路径
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E14` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990092);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    // 第一季 12 集扣减后命中第二季，路径同时给出每季容量与命中季
+    assert.equal(step.outputs.spilloverPath, 'S1=12 → S2（命中）');
+  });
+
+  await suite.test('cross-season spillover prefers the absolute episode number when a later season carries it', async () => {
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    // 第二季条目自带绝对编号 14 起的集标题，请求的 S1E14 应先按绝对集号命中第 14 集，而非按相对排位取第 2 集
+    catalog = [
+      makeAnime(title, 1, 1, 12, 'tencent', 990091),
+      makeAnime(`${title} 第二季`, 2, 14, 12, 'tencent', 990092)
+    ];
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E14` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990092);
+    assert.match(body.matches[0].episodeTitle, /第14集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    assert.equal(step.outputs.spilloverPath, 'S1=12 → S2（命中）');
+  });
+
+  await suite.test('cross-season spillover marks the hit season when a source lists fewer episodes than the TMDB standard', async () => {
+    await reset();
+    // TMDB 边界给出第一季 25 集；源上第一季只登记 15 集，请求 S01E20 超出源实际集数但仍落在第一季标准区间内
+    catalog = [
+      makeAnime(title, 1, 1, 15, 'tencent', 990093),
+      makeAnime(`${title} 第四季`, 4, 1, 3, 'tencent', 990094)
+    ];
+    // 检索结果需携带后续季标题，才会触发按 TMDB 边界收敛的跨季扩展
+    searchPayload = catalog.map(anime => ({ animeTitle: anime.animeTitle }));
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E20` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990093);
+    // 源集数偏短时取该季最后一集，路径同样以命中季收尾
+    assert.match(body.matches[0].episodeTitle, /第15集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    assert.equal(step.outputs.spilloverPath, 'S1（命中）');
+  });
+
+  await suite.test('cross-season spillover path is withheld once numbered recovery takes over', async () => {
+    await reset();
+    // 第四季实际只登记 3 集，请求的 S01E55 扣减后落在第四季第 5 集，该集不存在，顺延命中结果由编号纠正接管
+    catalog = [
+      makeAnime(title, 1, 1, 25, 'tencent', 990093),
+      makeAnime(`${title} 第四季`, 4, 1, 3, 'tencent', 990094)
+    ];
+    // 检索结果需携带后续季标题，才会触发按 TMDB 边界收敛的跨季扩展
+    searchPayload = catalog.map(anime => ({ animeTitle: anime.animeTitle }));
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E55` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'recovery');
+    assert.equal(step.outputs.spilloverPath, undefined);
+  });
+
+  await suite.test('cross-season spillover advances by TMDB capacity when the target exceeds the current season', async () => {
+    await reset();
+    // TMDB 边界给出第一季 25 集、第二季 13 集；源上第一季只登记 15 集，请求的 S01E30 仍应按 25 集扣减后命中第二季第 5 集
+    catalog = [
+      makeAnime(title, 1, 1, 15, 'tencent', 990093),
+      makeAnime(`${title} 第二季`, 2, 1, 13, 'tencent', 990095)
+    ];
+    // 检索结果需携带后续季标题，才会触发按 TMDB 边界收敛的跨季扩展
+    searchPayload = catalog.map(anime => ({ animeTitle: anime.animeTitle }));
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E30` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990095);
+    assert.match(body.matches[0].episodeTitle, /第5集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    // 路径按 TMDB 标准容量扣减，而非第二季实际登记的 13 集
+    assert.equal(step.outputs.spilloverPath, 'S1=25 → S2（命中）');
+  });
+
+  await suite.test('cross-season spillover under a title platform preference reports the hit season', async () => {
+    // 按剧优选命中时走偏好路径的季索引顺延，与非偏好路径一致地给出顺延路径
+    await reset({ USE_BANGUMI_DATA: 'false', TITLE_PLATFORM_MAP: `${title}->qq`, PLATFORM_ORDER: 'qq' });
+    catalog = [
+      makeAnime(title, 1, 1, 12, 'tencent', 990071),
+      makeAnime(`${title} 第二季`, 2, 1, 12, 'tencent', 990072)
+    ];
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E14` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990072);
+    assert.match(body.matches[0].episodeTitle, /第2集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    assert.equal(step.outputs.spilloverPath, 'S1=12 → S2（命中）');
+  });
+
+  await suite.test('cross-season spillover under a title platform preference advances by TMDB capacity', async () => {
+    // 偏好路径同样按 TMDB 标准容量扣减：第一季 25 集、第二季 13 集，请求 S01E30 扣减后命中第二季第 5 集
+    await reset({ TITLE_PLATFORM_MAP: `${title}->qq`, PLATFORM_ORDER: 'qq' });
+    catalog = [
+      makeAnime(title, 1, 1, 25, 'tencent', 990071),
+      makeAnime(`${title} 第二季`, 2, 1, 13, 'tencent', 990072)
+    ];
+    // 检索结果需携带后续季标题，才会触发按 TMDB 边界收敛的跨季扩展
+    searchPayload = catalog.map(anime => ({ animeTitle: anime.animeTitle }));
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E30` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990072);
+    assert.match(body.matches[0].episodeTitle, /第5集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    assert.equal(step.outputs.spilloverPath, 'S1=25 → S2（命中）');
+  });
+
+  await suite.test('cross-season spillover keeps the recap edition out of the season capacity without TMDB boundaries', async () => {
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    // 新编集版把全季重编为 44 集：缺季边界时仍应以正片 25 集作第一季容量，S01E84 才能落到第四季第18集
+    catalog = [
+      makeAnime(`${title} 新编集版`, 1, 1, 44, 'tencent', 990081),
+      makeAnime(title, 1, 1, 25, 'tencent', 990082),
+      makeAnime(`${title} 第二季`, 2, 1, 25, 'tencent', 990083),
+      makeAnime(`${title} 第三季`, 3, 1, 16, 'tencent', 990084),
+      makeAnime(`${title} 第四季`, 4, 1, 18, 'tencent', 990085)
+    ];
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E84` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990085);
+    assert.match(body.matches[0].episodeTitle, /第18集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    // 首季按正片 25 集扣减，而非新编集版的 44 集
+    assert.equal(step.outputs.spilloverPath, 'S1=25 → S2=25 → S3=16 → S4（命中）');
+  });
+
+  await suite.test('cross-season expansion records the boundary converged target season', async () => {
+    await reset();
+    // 检索结果含第三季标题（maxSeason=3），请求的 S01E30 落在 TMDB 第二季边界内，扩展应只收敛到第二季并跳过第三季
+    catalog = [
+      makeAnime(title, 1, 1, 25, 'tencent', 990093),
+      makeAnime(`${title} 第二季`, 2, 1, 13, 'tencent', 990095),
+      makeAnime(`${title} 第三季`, 3, 1, 8, 'tencent', 990096)
+    ];
+    searchPayload = catalog.map(anime => ({ animeTitle: anime.animeTitle }));
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E30` }) });
+    await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const expansion = trace.steps.find(item => item.name === '搜索·结果合并与跨季扩展');
+    assert.equal(expansion.outputs.crossSeasonApplied, true);
+    const effect = (expansion.changes || []).find(change => change.config === 'USE_BANGUMI_DATA');
+    assert.equal(effect.label, 'Bangumi Data 季边界收敛');
+    assert.equal(effect.hit, true);
+    // 默认扩展区间为 S2~S3，按季边界收敛后只拉取目标季 S2
+    assert.deepEqual(effect.before, { startSeason: 2, endSeason: 3 });
+    assert.equal(effect.after.startSeason, 2);
+    assert.equal(effect.after.endSeason, 2);
+    assert.equal(effect.after.boundaryCount, 7);
+  });
+
+  await suite.test('cross-season spillover uses the boundaries derived for the favorite cache', async () => {
+    await reset();
+    // 收藏缓存含全季条目；第一季实际 15 集而 TMDB 标准 25 集，只有按边界扣减才能把 S01E30 落到第二季第5集
+    catalog = [
+      makeAnime(title, 1, 1, 15, 'tencent', 990093),
+      makeAnime(`${title} 第二季`, 2, 1, 13, 'tencent', 990095)
+    ];
+    addFavorite(`${title}_S1`, catalog.map(({ links, ...anime }) => anime), catalog);
+    const trace = createTrace('POST', '/api/v2/match');
+    const request = new Request('http://localhost/api/v2/match', { method: 'POST', body: JSON.stringify({ fileName: `${title} S1E30` }) });
+    const response = await runWithTrace(trace, () => matchAnime(new URL(request.url), request, 'trail-client'));
+    finishTrace(trace, false);
+    const body = await response.json();
+    assert.equal(body.isMatched, true);
+    assert.equal(body.matches[0].animeId, 990095);
+    assert.match(body.matches[0].episodeTitle, /第5集/);
+    const step = trace.steps.find(item => item.name === '匹配·搜索与候选评分');
+    assert.equal(step.outputs.matchOrigin, 'spillover');
+    // 第一季按边界 25 集扣减后命中第二季
+    assert.equal(step.outputs.spilloverPath, 'S1=25 → S2（命中）');
+    // 收藏命中不触发目标季补搜
+    assert.deepEqual(calls.search, []);
+  });
+
+  await suite.test('proven positional E17/E19 substitutions are rejected instead of restoring a wrong hit', async () => {
+    for (const short of [true, false]) {
+      catalog = [makeAnime(title, 1, 1, 25), makeAnime(`${title} 第二季`, 2, 1, short ? 17 : 25, 'tencent', 990032)];
+      if (!short) catalog[1].links = catalog[1].links.filter(link => !link.title.includes('第18集'));
+      await reset({ USE_BANGUMI_DATA: 'false' });
+      await run(`${title} S1E43`);
+      await reset();
+      const corrected = await run(`${title} S1E43`);
+      assert.equal(corrected.isMatched, false);
+      assert.equal(calls.comments.length, 0);
+    }
+  });
+
+  await suite.test('a wrong-season fallback is replaced only with a verified episode', async () => {
+    catalog = [makeAnime(`${title} 第三季`, 3, 1, 24)];
+    await reset({ USE_BANGUMI_DATA: 'false' });
+    const old = await run(`${title} S4E18`);
+    assert.match(old.matches[0].animeTitle, /第三季/);
+    await reset();
+    provider = () => calls.details.length === 1 ? catalog : [makeAnime(`${title} 第四季`, 4, 1, 24, 'iqiyi', 990033)];
+    const corrected = await run(`${title} S4E18`);
+    assert.match(corrected.matches[0].animeTitle, /第四季/);
+    assert.match(corrected.matches[0].episodeTitle, /第18集/);
+    assert.equal(calls.comments.length, 1);
+    assert.deepEqual(calls.details, [4, 4]);
+  });
+
+  await suite.test('recovery uses the existing time offset and cache pipeline without applying offsets twice', async () => {
+    await reset({ DANMU_OFFSET: `${title}/S04/E18:5` });
+    catalog = [makeAnime(`${title} 第四季`, 4)];
+    const result = await run(`${title} S1E84`);
+    const response = await getComment(`/api/v2/comment/${result.matches[0].episodeId}`, 'json', false, 'recovery-client');
+    assert.equal((await response.json()).comments[0].p.split(',')[0], '6.00');
+    assert.equal(calls.comments.length, 1);
+  });
+
+  await suite.test('metadata ambiguity and version mismatch preserve existing fallback behavior', async () => {
+    for (const fileName of ['没有季边界 S1E27', `${title}.2019.S1E84`]) {
+      catalog = fileName.startsWith('没有') ? [makeAnime('没有季边界', 1, 1, 13), makeAnime('没有季边界 第二季', 2)] : [makeAnime(`${title} 第四季(2019)`, 4)];
+      await reset({ USE_BANGUMI_DATA: 'false' }); const baseline = await run(fileName);
+      await reset(); const actual = await run(fileName);
+      assert.deepEqual(actual, baseline);
+      assert.equal(calls.comments.length, 0);
+    }
+  });
+
+  await suite.test('warm requests reuse successful probes and never write explicit preferences', async () => {
+    await reset(); catalog = [makeAnime(`${title} 第四季`, 4)];
+    const first = await run(`${title} S1E84`);
+    const before = structuredClone(calls);
+    Globals.reInit(); Globals.envs.sourceOrderArr = ['tencent'];
+    const second = await run(`${title} S1E84`);
+    assert.deepEqual(second, first); assert.equal(calls.comments.length, 1);
+    assert.deepEqual(calls, before, 'the second recovery must not search or probe again');
+    const preference = JSON.stringify([...Globals.lastSelectMap]);
+    await getComment(`/api/v2/comment/${first.matches[0].episodeId}`, 'json', false, 'recovery-client');
+    assert.equal(JSON.stringify([...Globals.lastSelectMap]), preference);
+    const ordinary = await run(`${title} S4E18`, 'ordinary-client');
+    assert.equal(ordinary.isMatched, true); assert.equal(calls.comments.length, 1);
+    assert.equal(getLastSearch('ordinary-client').season, 4);
+    assert.equal(getLastSearch('recovery-client').season, 1);
+  });
+
+  await suite.test('default comment threshold may refetch and concurrent clients retain their contexts', async () => {
+    await reset({ COMMENT_CACHE_MIN_COUNT: '100' }); catalog = [makeAnime(`${title} 第四季`, 4)];
+    const first = await run(`${title} S1E84`, 'first');
+    await getComment(`/api/v2/comment/${first.matches[0].episodeId}`, 'json', false, 'first');
+    assert.equal(calls.comments.length, 2);
+    setSearchCache(`${title}_S4`, catalog.map(({ links, ...anime }) => anime), new Map(catalog.map(anime => [String(anime.animeId), anime])));
+    await Promise.all([run(`${title} S1E84`, 'first'), run(`${title} S4E18`, 'second')]);
+    assert.equal(getLastSearch('first').episode, 84);
+    assert.equal(getLastSearch('second').episode, 18);
+    assert.equal(Globals.lastSelectMap.get(title)?.explicitBySeason, undefined);
+  });
+
+  await suite.test('search and comment cache invalidation prevent a stale recovery fast path', async () => {
+    for (const mutation of [
+      () => Globals.searchCache.clear(),
+      () => { for (const entry of Globals.searchCache.values()) entry.timestamp = 0; },
+      () => Globals.commentCache.clear(),
+      () => { for (const entry of Globals.commentCache.values()) entry.timestamp = 0; },
+      () => clearBangumiDataCache(false),
+      () => { Globals.envs.danmuOffset = `${title}/S04/E18:5`; }
+    ]) {
+      await reset();
+      provider = season => season === 4 ? [makeAnime(`${title} 第四季`, 4)] : [];
+      const first = await run(`${title} S1E84`);
+      const before = calls.search.length;
+      mutation();
+      assert.deepEqual(await run(`${title} S1E84`), first);
+      assert.ok(calls.search.length > before, String(mutation));
+    }
+  });
+
+  await suite.test('platform changes, explicit mappings and manual offsets override cached recovery', async () => {
+    await reset({ PLATFORM_ORDER: 'qq,qiyi' });
+    catalog = [makeAnime(`${title} 第四季`, 4), makeAnime(`${title} 第四季`, 4, 1, 24, 'iqiyi', 990033)];
+    assert.equal((await run(`${title} S1E84`)).matches[0].animeId, 990031);
+    Globals.envs.platformOrderArr = ['qiyi', 'qq', null];
+    assert.equal((await run(`${title} S1E84`)).matches[0].animeId, 990033);
+    assert.equal(calls.comments.length, 2);
+    Globals.env = { ...Globals.env, AUTO_MATCH_MAPPING_TABLE: `${title} S1E84 -> ${title} S4E19` };
+    Globals.reInit(); Globals.envs.sourceOrderArr = ['tencent'];
+    assert.match((await run(`${title} S1E84`)).matches[0].episodeTitle, /第19集/);
+    assert.equal(calls.comments.length, 2);
+    setPreferForTitle(title, catalog[0].animeId, 'tencent', 1, '84:【qq】 第20集');
+    assert.match((await run(`${title} S1E84`)).matches[0].episodeTitle, /第20集/);
+    assert.equal(calls.comments.length, 2);
+  });
+
+  await suite.test('AI and favorite selections are not bypassed by a previous recovery', async () => {
+    await reset(); catalog = [makeAnime(`${title} 第四季`, 4)];
+    await run(`${title} S1E84`);
+    Globals.aiValid = true; aiIndex = 0;
+    await run(`${title} S1E84`);
+    assert.ok(calls.ai > 0);
+    Globals.aiValid = false;
+    catalog = [makeAnime(title, 1, 1, 90, 'iqiyi', 990033)];
+    addFavorite(`${title}_S1`, catalog.map(({ links, ...anime }) => anime), catalog);
+    const before = structuredClone(calls);
+    const favorites = JSON.stringify([...Globals.favoriteCache]);
+    const result = await run(`${title} S1E84`);
+    assert.equal(result.matches[0].animeId, 990033);
+    assert.match(result.matches[0].episodeTitle, /第84集/);
+    assert.deepEqual(calls, before);
+    assert.equal(JSON.stringify([...Globals.favoriteCache]), favorites);
+  });
+
+  await suite.test('network unknown and below-threshold comments do not suppress subsequent retries', async () => {
+    for (const state of ['failed', 'available']) {
+      await reset({ COMMENT_CACHE_MIN_COUNT: '100' });
+      provider = season => season === 4 ? [makeAnime(`${title} 第四季`, 4)] : [];
+      commentState.set('tencent', state);
+      const first = await run(`${title} S1E84`);
+      assert.equal(first.isMatched, true);
+      const before = calls.search.length;
+      assert.deepEqual(await run(`${title} S1E84`), first);
+      assert.ok(calls.search.length > before);
+      assert.equal(calls.comments.length, 2);
+    }
+  });
+
+  await suite.test('a warm recovery cannot override a request for a different release year', async () => {
+    await reset();
+    provider = season => season === 4 ? [makeAnime(`${title} 第四季`, 4)] : [];
+    assert.equal((await run(`${title}.2016.S1E84`)).isMatched, true);
+    const before = calls.search.length;
+    assert.equal((await run(`${title}.2019.S1E84`)).isMatched, false);
+    assert.ok(calls.search.length > before);
+    assert.equal(calls.comments.length, 1);
+  });
+
+  await suite.test('catalog refresh during a probe is not hidden by the completed recovery', async () => {
+    await reset(); catalog = [makeAnime(`${title} 第四季`, 4)];
+    let started;
+    let release;
+    const probing = new Promise(resolve => { started = resolve; });
+    const pending = new Promise(resolve => { release = resolve; });
+    beforeComments = () => { started(); return pending; };
+    const first = run(`${title} S1E84`);
+    await probing;
+    const complete = makeAnime(title, 1, 1, 90, 'iqiyi', 990033);
+    setSearchCache(`${title}_S1`, [complete], new Map([[String(complete.animeId), complete]]));
+    release();
+    assert.match((await first).matches[0].episodeTitle, /第18集/);
+    const next = await run(`${title} S1E84`);
+    assert.equal(next.matches[0].animeId, 990033);
+    assert.match(next.matches[0].episodeTitle, /第84集/);
+    assert.equal(calls.comments.length, 1);
   });
 });

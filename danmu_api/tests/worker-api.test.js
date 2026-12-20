@@ -11,7 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { parseLocalDanmu } from '../utils/local-danmu-parser.js';
-import { handleRequest, handleRequestWithTrace, netlifyHandler, vercelHandler } from '../worker.js';
+import worker, { handleRequest, handleRequestWithTrace, netlifyHandler, vercelHandler } from '../worker.js';
+import AIClient from '../utils/ai-util.js';
 import { getTraceRecords } from '../utils/pipeline-trace.js';
 import { MockRequest, parseResponse, readRequestBody, urlPrefix, withMockFetch } from './helpers/context.js';
 import { localDanmuEncodings, localDanmuExpected, localDanmuJson } from './helpers/local-danmu.js';
@@ -41,6 +42,54 @@ test('GET / should return welcome message', async () => {
 
     assert.equal(res.status, 200);
   });
+
+test('ASS endpoints render cached data with current env settings and preserve segment lists', async context => {
+  resetSearchState();
+  context.after(resetSearchState);
+  let fetches = 0;
+  context.mock.method(IqiyiSource.prototype, 'getComments', async (url, platform, segmentFlag) => {
+    if (segmentFlag) return { type: 'qiyi', segmentList: [{ type: 'qiyi', segment_start: 0, segment_end: 60, url: 'https://example.test/ass-segment' }] };
+    fetches += 1;
+    return [{ p: '10,1,16711680,iqiyi', m: 'ASS 接口' }];
+  });
+  context.mock.method(IqiyiSource.prototype, 'getSegmentComments', async () => [{ p: '12,5,16777215,iqiyi', m: 'ASS 分片' }]);
+  addAnime({
+    animeId: 5031000, bangumiId: 'ass-test', animeTitle: 'ASS 测试', source: 'iqiyi',
+    links: [{ title: '【qiyi】 第1集', url: 'https://www.iqiyi.com/v_ass_test.html' }],
+  });
+  const episodeId = Globals.animes.find(anime => anime.animeId === 5031000).links[0].id;
+  const endpoint = '/api/v2/comment/' + episodeId;
+  const env = { LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', COMMENT_CACHE_MIN_COUNT: '0' };
+  const request = (path, extra = {}, options = {}) => handleRequest(new MockRequest(urlPrefix + path, options), { ...env, ...extra }, undefined, 'ass-test');
+  const json = await request(endpoint + '?format=json');
+  assert.equal((await json.json()).comments.length, 1);
+  for (const [name, size] of [['First Font', '32'], ['Second Font', '48']]) {
+    const response = await request(endpoint + '?format=ass', { ASS_FONT_NAME: name, ASS_FONT_SIZE: size });
+    assert.equal(response.headers.get('content-type'), 'text/x-ssa; charset=utf-8');
+    assert.equal(response.headers.get('content-disposition'), null);
+    assert.ok((await response.text()).includes(`Style: Default,${name},${size},`));
+  }
+  const styled = await request(endpoint + '?format=ass', {
+    ASS_FONT_NAME: 'Styled Font', ASS_FONT_SIZE: '40', ASS_BOLD: 'true',
+    ASS_RESOLUTION: '720p', ASS_OUTLINE: '4', ASS_LINE_GAP: '6', ASS_SIDE_MARGIN: '8',
+  });
+  const styledText = await styled.text();
+  assert.match(styledText, /PlayResX: 1280\nPlayResY: 720/);
+  assert.match(styledText, /Style: Default,Styled Font,27,/);
+  assert.match(styledText, /,1,0,0,0,100,100,0,0,1,2.667,0,7,0,0,0,0$/m);
+  assert.equal(fetches, 1);
+  const fromUrl = await request('/api/v2/comment?url=https://www.iqiyi.com/v_ass_test.html', { DANMU_OUTPUT_FORMAT: 'ass' });
+  assert.match(fromUrl.headers.get('content-type'), /text\/x-ssa/);
+  assert.match(await fromUrl.text(), /ASS 接口/);
+  Globals.commentCache = new Map();
+  const segments = await request(endpoint + '?format=ass&segmentflag=true');
+  assert.equal(segments.headers.get('content-type'), 'application/json');
+  const segment = (await segments.json()).comments.segmentList[0];
+  const segmentResponse = await request('/api/v2/segmentcomment?format=ass', {}, { method: 'POST', body: segment });
+  assert.match(segmentResponse.headers.get('content-type'), /text\/x-ssa/);
+  assert.match(await segmentResponse.text(), /ASS 分片/);
+});
+
 for (const [encoding, encode] of localDanmuEncodings) {
   test(`multipart upload preserves and parses ${encoding} across byte boundaries`, async () => {
     const fileBytes = encode(localDanmuJson);
@@ -61,7 +110,7 @@ for (const [encoding, encode] of localDanmuEncodings) {
     const file = form.get('file');
     const uploadedBytes = Buffer.from(await file.arrayBuffer());
     assert.deepEqual(uploadedBytes, fileBytes);
-    assert.deepEqual(parseLocalDanmu(uploadedBytes, file.name), localDanmuExpected);
+    assert.deepEqual(await parseLocalDanmu(uploadedBytes, file.name), localDanmuExpected);
   });
 }
 test('ordinary JSON request bodies retain multibyte characters across chunks', async () => {
@@ -274,6 +323,118 @@ test('GET /api/v2/comment/:id applies rule offset to videoDuration', async () =>
     Globals.commentCache = new Map();
     Globals.requestHistory = new Map();
     Globals.logBuffer.length = 0;
+  }
+});
+
+test('GET /api/v2/comment/:id applies a newly configured offset after the old cache is warm', async () => {
+  Globals.init({});
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+  Globals.requestHistory = new Map();
+  Globals.logBuffer.length = 0;
+
+  const baseEnv = { LOG_LEVEL: 'info', RATE_LIMIT_MAX_REQUESTS: '0' };
+  const originalIqiyiGetComments = IqiyiSource.prototype.getComments;
+  let commentFetches = 0;
+  IqiyiSource.prototype.getComments = async function() {
+    commentFetches += 1;
+    return Array.from({ length: 120 }, () => ({ p: '10.00,1,16777215,iqiyi', m: '重器弹幕' }));
+  };
+
+  try {
+    addAnime({
+      animeId: 5030998, bangumiId: 'iqiyi-heavy', animeTitle: '重器(2024)【电视剧】from iqiyi',
+      type: 'tvseries', typeDescription: 'TV', source: 'iqiyi',
+      links: [{ title: '【qiyi】 第1集', url: 'https://www.iqiyi.com/v_heavy.html' }],
+    });
+    const episode = Globals.animes.find(anime => anime.animeId === 5030998).links[0];
+    const request = () => new MockRequest(
+      urlPrefix + '/api/v2/comment/' + episode.id + '?format=json',
+      { method: 'GET' }
+    );
+
+    const plain = await parseResponse(await handleRequest(request(), baseEnv, undefined, 'offset-cache-test'));
+    assert.equal(plain.comments[0].p.split(',')[0], '10.00');
+    assert.equal(commentFetches, 1);
+
+    Globals.logBuffer.length = 0;
+    const offsetEnv = { ...baseEnv, DANMU_OFFSET: '重器@iqiyi:33' };
+    const offset = await parseResponse(await handleRequest(request(), offsetEnv, undefined, 'offset-cache-test'));
+    assert.equal(offset.comments[0].p.split(',')[0], '43.00');
+    assert.equal(commentFetches, 2, 'offset 变化后必须重新拉取，不能复用旧缓存');
+    assert.ok(Globals.logBuffer.some(entry => entry.message === '[system] [offset] 重器 命中偏移规则: 重器@iqiyi:33'));
+
+    const cached = await parseResponse(await handleRequest(request(), offsetEnv, undefined, 'offset-cache-test'));
+    assert.equal(cached.comments[0].p.split(',')[0], '43.00');
+    assert.equal(commentFetches, 2, '相同 offset 配置应继续命中缓存');
+
+    const changed = await parseResponse(await handleRequest(request(), {
+      ...baseEnv,
+      DANMU_OFFSET: '重器@iqiyi:44',
+    }, undefined, 'offset-cache-test'));
+    assert.equal(changed.comments[0].p.split(',')[0], '54.00');
+    assert.equal(commentFetches, 3, '修改 offset 后应使用新的缓存键重新拉取');
+  } finally {
+    IqiyiSource.prototype.getComments = originalIqiyiGetComments;
+    Globals.init({});
+    Globals.animes = [];
+    Globals.episodeIds = [];
+    Globals.episodeNum = 10001;
+    Globals.commentCache = new Map();
+    Globals.requestHistory = new Map();
+    Globals.logBuffer.length = 0;
+  }
+});
+
+test('GET /api/v2/comment/:id treats an offset-signature cache hit as a cache hit for rate limiting', async () => {
+  Globals.init({});
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+  Globals.requestHistory = new Map();
+
+  const env = {
+    LOG_LEVEL: 'error',
+    RATE_LIMIT_MAX_REQUESTS: '1',
+    DANMU_OFFSET: '重器@iqiyi:33',
+  };
+  const originalIqiyiGetComments = IqiyiSource.prototype.getComments;
+  let commentFetches = 0;
+  IqiyiSource.prototype.getComments = async function() {
+    commentFetches += 1;
+    return Array.from({ length: 120 }, () => ({ p: '10.00,1,16777215,iqiyi', m: '重器弹幕' }));
+  };
+
+  try {
+    addAnime({
+      animeId: 5030999, bangumiId: 'iqiyi-heavy-rate', animeTitle: '重器(2024)【电视剧】from iqiyi',
+      type: 'tvseries', typeDescription: 'TV', source: 'iqiyi',
+      links: [{ title: '【qiyi】 第1集', url: 'https://www.iqiyi.com/v_heavy_rate.html' }],
+    });
+    const episode = Globals.animes.find(anime => anime.animeId === 5030999).links[0];
+    const request = () => new MockRequest(
+      urlPrefix + '/api/v2/comment/' + episode.id + '?format=json',
+      { method: 'GET' }
+    );
+
+    const first = await handleRequest(request(), env, undefined, 'offset-rate-test');
+    assert.equal(first.status, 200);
+    assert.equal(commentFetches, 1);
+
+    const second = await handleRequest(request(), env, undefined, 'offset-rate-test');
+    assert.equal(second.status, 200, '同一偏移配置的缓存命中不应再触发限流');
+    assert.equal(commentFetches, 1);
+  } finally {
+    IqiyiSource.prototype.getComments = originalIqiyiGetComments;
+    Globals.init({});
+    Globals.animes = [];
+    Globals.episodeIds = [];
+    Globals.episodeNum = 10001;
+    Globals.commentCache = new Map();
+    Globals.requestHistory = new Map();
   }
 });
 
@@ -1397,6 +1558,40 @@ test('worker 自定义 TOKEN 下管理接口只接受 ADMIN_TOKEN', async () => 
   assert.strictEqual(adminToken.json.message, '缺少环境变量名称');
 });
 
+test('worker env 接口拒绝含换行或等号等非法字符的环境变量名', async () => {
+  const env = { TOKEN: '87654321', ADMIN_TOKEN: 'admin-tok' };
+  const cases = [
+    ['INJECTED\nHACKED=1', '换行注入'],
+    ['A=B', '等号'],
+    ['A B', '空格'],
+    ['1ABC', '数字开头'],
+    ['A-B', '连字符'],
+  ];
+  for (const [key, label] of cases) {
+    const res = await callWorker('http://localhost/admin-tok/api/env/set', {
+      method: 'POST', env, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, value: 'x' }),
+    });
+    assert.strictEqual(res.status, 400, `${label} 应被拒绝`);
+    assert.match(res.json.message, /环境变量名称/, `${label} 应返回名称格式提示`);
+  }
+
+  const legal = await callWorker('http://localhost/admin-tok/api/env/set', {
+    method: 'POST', env, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key: 'MY_CUSTOM_KEY', value: 'x' }),
+  });
+  assert.notStrictEqual(legal.status, 400, '合法名称不应被名称校验拦截');
+});
+
+test('worker local-danmu 路径含非法 percent 编码时按资源不存在返回', async () => {
+  // 路径解码失败不应抛 500，按未匹配的资源键返回未找到
+  const env = { TOKEN: 'local-user-token', ADMIN_TOKEN: 'local-admin-token' };
+  const res = await callWorker('http://localhost/local-user-token/api/local-danmu/%E0%A4%A', { env });
+  assert.strictEqual(res.status, 404);
+  assert.strictEqual(res.json.success, false);
+  assert.strictEqual(res.json.errorMessage, '资源不存在');
+});
+
 // ============================================================================
 // 远程剧名映射表
 // ============================================================================
@@ -1714,4 +1909,24 @@ test('请求记录回填响应状态码', async () => {
     env, 'node', '1.1.1.1',
   );
   assert.equal(Globals.reqRecords.at(-1).statusCode, 400);
+});
+
+test('Cloudflare returns the response while waitUntil owns AI verification', async t => {
+  const task = Promise.withResolvers();
+  const background = [];
+  t.mock.method(AIClient.prototype, 'verify', () => task.promise);
+  t.after(() => task.resolve({ ok: false }));
+
+  const response = await worker.fetch(new Request('http://localhost/'), {
+    AI_BASE_URL: 'https://ai-waituntil.example/v1',
+    AI_API_KEY: 'waituntil-fixture',
+    AI_MODEL: 'waituntil-fixture',
+    LOG_LEVEL: 'error',
+    USE_BANGUMI_DATA: 'false',
+  }, { waitUntil: promise => background.push(promise) });
+
+  assert.equal(response.status, 200);
+  assert.ok(background.length >= 1);
+  task.resolve({ ok: true });
+  await Promise.all(background);
 });

@@ -52,7 +52,7 @@ LogVar 弹幕 API 服务器
 ## 功能
 - **API 接口**：
   - `GET /api/v2/search/anime?keyword=${queryTitle}`：根据关键字搜索动漫。
-  - `POST /api/v2/match`：根据关键字匹配动漫，用于自动匹配。（已支持在match接口中通过@语法动态指定平台优先级，如`赴山海 S01E28 @qiyi`；已支持从网盘资源命名，如`无忧渡.S01E01.2160p.WEB-DL.H265.DDP.5.1`中提取 title/season/episode）；可通过 `AUTO_MATCH_MAPPING_TABLE` 配置跨标题、跨季和集数范围映射，也可通过 `AUTO_MATCH_MAPPING_TABLE_URL` 订阅远程规则；已支持外语标题匹配，如`Blood.River.S01E05`，需配置环境变量`TITLE_TO_CHINESE`使用；已适配该格式`爱情公寓.ipartment.2009.S03E05.H.265.25fps.mkv`标题；已支持AI自动匹配，需配合AI相关环境变量使用
+  - `POST /api/v2/match`：根据关键字匹配动漫，用于自动匹配。（已支持在match接口中通过@语法动态指定平台优先级，如`赴山海 S01E28 @qiyi`；已支持从网盘资源命名，如`无忧渡.S01E01.2160p.WEB-DL.H265.DDP.5.1`中提取 title/season/episode；`S00E01`与`S0E01`按特别篇匹配，只接受标题明确带`特别篇`、`番外`、`OVA`、`OAD`、`SP`或`Special`的候选；支持完整 Emby 路径与 `剧名_31`、`剧名.32`、`剧名-33` 等集号格式）；可通过 `AUTO_MATCH_MAPPING_TABLE` 配置跨标题、跨季和集数范围映射，也可通过 `AUTO_MATCH_MAPPING_TABLE_URL` 订阅远程规则；已支持外语标题匹配，如`Blood.River.S01E05`，需配置环境变量`TITLE_TO_CHINESE`使用；已适配该格式`爱情公寓.ipartment.2009.S03E05.H.265.25fps.mkv`标题；已支持AI自动匹配，需配合AI相关环境变量使用
   - `GET /api/v2/search/episodes`：根据关键词搜索所有匹配的剧集信息。
   - `GET /api/v2/bangumi/:animeId`：获取指定动漫的详细信息。
   - `GET /api/v2/comment/:commentId?format=json&duration=true`：获取指定弹幕评论；当 `duration=true` 且返回 JSON 时，会额外附带 `videoDuration` 字段，优先返回源站时长，拿不到时返回 `0`。
@@ -72,12 +72,13 @@ LogVar 弹幕 API 服务器
   - `GET /api/v2/local-danmu/:resourceKey`：获取指定本地弹幕资源的元数据；`DELETE /api/v2/local-danmu/:resourceKey`：删除资源。
   - `PATCH /api/v2/local-danmu/:resourceKey`：编辑本地弹幕元数据；`scope=resource` 修改集数和显示文件名，`scope=group` 修改当前季的标题、年份、类型和季数。目标资源已存在时返回冲突错误，不会覆盖原文件。
   - 本地弹幕接口需要 `TOKEN` 或 `ADMIN_TOKEN`。默认仅管理员可上传和删除；设置 `LOCAL_DANMU_NOT_REQUIRE_ADMIN=true` 后，普通 `TOKEN` 也可执行上传和删除。Node/Docker 将资源保存到 `.cache/local-danmu`，云端部署使用 Redis 持久化。
-- **弹幕格式输出**：支持 JSON 和 XML 及 [@dan-uni/dan-any](https://github.com/ani-uni/dan-any)支持的全部输出格式 输出，通过以下方式配置：
-  - 环境变量：`DANMU_OUTPUT_FORMAT=json|xml|artplayer.json|baha.json|bili.xml|danuni.json|danuni.binpb|ddplay.json|dplayer.json|vod.json`（默认：json）
+- **弹幕格式输出**：支持 JSON、XML、ASS 及 [dan-any](https://github.com/ani-uni/dan-any) v3（`@ani-uni/dan-any` WASM / `@dan-uni/dan-any` 纯 JS 自动切换）支持的全部可导出格式，通过以下方式配置：
+  - 环境变量：`DANMU_OUTPUT_FORMAT=json|xml|ass|...`（默认：json，支持 `ddplay.json`、`dplayer.json`、`artplayer.json`、`vod.json`、`animeko.json`、`generic.delimited`、`bili.xml`、`bili.pb`、`bili.pb.bstar`、`baha.json`、`iqiyi.xml`、`iqiyi.pb`、`tencent.json`、`tencent.pb`、`youku.json`、`mgtv.json`、`sohu.json`、`leshi.json`、`xigua.json`、`xigua.pb`、`migu.json`、`renren.json`、`hongguo.json`、`maiduidui.json`、`hanjutv.json`、`aiyifan.json`、`tucao.xml`、`lanerc.json`、`5dm.json`、`danuni.v3.bundle`、`danuni.v2.json`、`danuni.v2.binpb`；同时兼容旧别名 `danuni.json`、`danuni.binpb`）
   - 查询参数：`?format=xml` 或 `?format=json` ...（优先级最高）
   - 优先级：查询参数 > 环境变量 > 默认值
   - 示例：`GET /api/v2/comment/10001?format=xml` 返回 XML 格式弹幕
   - **XML 格式说明**：完全遵循 Bilibili 标准格式，8字段标准弹幕属性
+  - **ASS 格式说明**：`?format=ass` 返回 `text/x-ssa; charset=utf-8` 字幕文本，使用 dan-any v3 内置 `generic-ass` 导出器，支持滚动、顶部和底部弹幕；画布可选 720p、1080p 或 4K，默认 1080p，字号、描边、行距和边距按 1080p 基准自动等比缩放，内置字宽估算与轨道碰撞避让，轨道满时跳过溢出弹幕，不嵌入 RAW 注释。样式仅通过 `ASS_*` 环境变量配置，非法值回退默认值；不支持样式查询参数。缓存只保存弹幕，配置变化后会重新渲染。分片地址列表及转换失败时保持 JSON；管理页可导出 `.ass`，Forward widget 不支持 ASS，保持 JSON。
 - **日志记录**：捕获 `console.log`（info 级别）和 `console.error`（error 级别），JSON 内容格式化输出。
 - **永久收藏缓存**：适合《火影忍者》《名侦探柯南》等集数较多、重复搜索耗时较长的剧集。只缓存剧集搜索结果，不缓存弹幕。
   - `GET /api/v2/favorite/list` 是公开只读接口，无需 token。其他收藏接口在自定义 `TOKEN` 时，必须使用 `/{TOKEN}/api/v2/favorite/...` 或 `/{ADMIN_TOKEN}/api/v2/favorite/...` 形式显式携带 token；使用默认 `TOKEN=87654321` 且未开启管理员限制时可省略 token。配置 `FAVORITE_REQUIRE_ADMIN=true` 后，写入和管理操作仅允许 `ADMIN_TOKEN`。
@@ -215,7 +216,7 @@ LogVar 弹幕 API 服务器
 
    | 验证范围 | 源 |
    | --- | --- |
-   | `full-chain`：Forward 搜索 → 详情 → 分段列表 → 弹幕 | `bilibili`（国王排名）、`hongguo`（持械入宋）、`renren`（瑞克和莫蒂）、`dandan`（葬送的芙莉莲）、`animeko`（葬送的芙莉莲）、`custom`（庆余年）、`tencent`（子夜归）、`iqiyi`（赴山海）、`imgo`（锦月如歌）、`youku`（黑白局）、`migu`（低智商犯罪）、`sohu`（风生水起）、`leshi`（甄嬛传）、`xigua`（大宋提刑官）、`maiduidui`（寻秦记）、`aiyifan`（子夜归）、`hanjutv`（请回答1988）、`bahamut`（胆大党） |
+   | `full-chain`：Forward 搜索 → 详情 → 分段列表 → 弹幕 | `bilibili`（国王排名）、`hongguo`（持械入宋）、`renren`（瑞克和莫蒂）、`dandan`（葬送的芙莉莲）、`animeko`（葬送的芙莉莲）、`lanerc`（葬送的芙莉莲）、`5dm`（沉默魔女的秘密）、`custom`（庆余年）、`tencent`（子夜归）、`iqiyi`（赴山海）、`imgo`（锦月如歌）、`youku`（黑白局）、`migu`（低智商犯罪）、`sohu`（风生水起）、`leshi`（甄嬛传）、`xigua`（大宋提刑官）、`maiduidui`（寻秦记）、`aiyifan`（子夜归）、`hanjutv`（请回答1988）、`bahamut`（胆大党） |
    | `search`：实际搜索并校验标题命中；不宣称下游弹幕已通过 | `360`、`douban`、`tmdb`（需 `TMDB_API_KEY`） |
    | 按测试策略固定跳过 | `vod`、`other`（保留矩阵条目并显示 `SKIP`，不发送源请求） |
    | 缺配置跳过 | `dandan` 需同时提供 `DANDANPLAY_ACCOUNT` 和 `DANDANPLAY_PASSWORD`；`custom` 需 `CUSTOM_SOURCE_API_URL`；`tmdb` 需 `TMDB_API_KEY`。Bilibili Cookie 非必需，但匿名请求可能被限流 |
@@ -223,7 +224,7 @@ LogVar 弹幕 API 服务器
 
    > HTTP 测试桥透传 `encoding`，按显式编码、响应 charset、UTF-8 的顺序解码；`auto` 使用响应 charset。搜狐的 GBK/GB2312 剧集响应在 Swift 原生层解码，不向 JSC 注入 `TextEncoder` 或 `TextDecoder`。`npm run test:rex-jsc` 还会离线验证原生解码、JSONP、显式 Base64 和编码错误处理。
 
-   > 联网失败请结合 `--report` 中的请求状态和日志判断：西瓜移动搜索偶发返回 HTTP 500，源内仅对 500/502/503/504 重试一次，并绕过请求内失败响应缓存；持续失败明确记录 HTTP 状态，不再当作正常无结果。埋堆堆搜索可能返回 HTTP 200、`msgType:0` 但 `searchResultList:[]`，这表示上游本次返回空结果，不等于签名错误；不通过固定 ID、改测试片名或无限重试掩盖。可用 `--sources xigua,maiduidui --report /tmp/rex-two-sources.json` 单独复查；一次 PASS 不保证上游持续可用。
+   > 联网失败请结合 `--report` 中的请求状态和日志判断：西瓜移动搜索偶发返回 HTTP 500，源内仅对 500/502/503/504 重试一次，并绕过请求内失败响应缓存；持续失败明确记录 HTTP 状态，不再当作正常无结果。埋堆堆搜索可能短时返回 HTTP 200、`msgType:0` 但 `searchResultList:[]`，这表示上游本次返回空结果，不等于签名错误；实测同一出口、同一签名下结果会在完整数据与空列表之间波动，带根路径 `Referer` 时更容易被判为空，因此源内固定使用搜索页 `Referer` 和网页端请求上下文，并对空结果按 600ms、1400ms、3000ms、5000ms、5000ms（约 15s）分级重试，单次请求超时 8s；恢复时日志会标注“空结果重试 N 次后恢复”，连续 6 次仍为空才结束并明确记录。不通过固定 ID、改测试片名或无限重试掩盖。可用 `--sources xigua,maiduidui --report /tmp/rex-two-sources.json` 单独复查；一次 PASS 不保证上游持续可用。
    > HTTP 测试桥默认跟随重定向，`allow_redirects: false` 时保留原始 302 和 `Location`，供 NipaPlay 关联弹幕链接解析；策略按请求隔离。离线 JSC 检查使用本机临时 HTTP 服务验证重定向，不访问外部站点。诊断不采集登录/认证接口的 `upstreamCode`，其他接口仅记录数字或短状态枚举，避免输出登录响应中的长 `code` 数据。
    > 这仍是 macOS JSC + 模拟 Widget 宿主，不是 Rex iOS App；HTTP 桥同步等待原生请求，不校准真实 App 的并发调度、iOS 引擎版本或网络环境。上游返回成功和兼容层断言通过，也不能证明已覆盖所有 Rex 真机故障。
    > 提交 PR 或推送到 main 时会由 `.github/workflows/test.yml` 自动执行 `npm install` + `npm test`（无需任何 secrets，
@@ -231,7 +232,7 @@ LogVar 弹幕 API 服务器
    > `configs/cache-persistence.test.js` 与 `configs/cache-backends.test.js` 的子进程依赖 `--experimental-test-module-mocks`。
    > 全新 clone 里没有 `config/.env`（仅跟踪 `config/.env.example`），相关用例会自行临时生成并清理，无需手工准备。
 
-   > `apis/match-regression.test.js` 固化了种子 `575` 的 3000 组离线匹配场景：1703 个旧命中保持完整响应一致，13 个经过验证的年份补偿结果单独列入白名单，其余请求保持未匹配；同时检查搜索/详情/AI 调用次数。该测试随 `npm test` 执行，使用固定预期，不依赖运行时 Git 或 `HEAD`。基准来源与维护方式见 [匹配回归基准说明](danmu_api/tests/fixtures/match-regression-seed-575.md)。
+   > `apis/match-regression.test.js` 固化了种子 `575` 的 3000 组离线匹配场景：524 个 `S00E*` 场景全部作为负例，断言普通 TV 不得冒充特别篇；其余 2476 个场景中保留 1277 个旧命中、13 个经过验证的年份补偿白名单和 1186 个旧未命中。旧基线中的 426 个 S00 假阳性改为未命中，45 次旧 AI 调用也因特别篇前置过滤不再发生；测试同时检查搜索、详情、AI 和真实网络调用次数。该测试随 `npm test` 执行，使用固定预期，不依赖运行时 Git 或 `HEAD`。基准来源与维护方式见 [匹配回归基准说明](danmu_api/tests/fixtures/match-regression-seed-575.md)。
 
    > `apis/match-title-cleanup.test.js` 补充括号命名和旧配置兼容测试，包含修改前保存的 39 组固定基准、14 组组合回归基准、420 组配置交叉基准及 17 组历史上下文基准，并覆盖不清空状态的连续年份请求；查询词清理、新规则生效等有意变化单独断言，详见 [匹配标题清理基准说明](danmu_api/tests/fixtures/match-title-cleanup.md)。
 
@@ -537,8 +538,8 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 | FAVORITE_REQUIRE_ADMIN | 【可选】收藏写入和管理接口是否必须使用 `ADMIN_TOKEN`，默认为 `false`。设为 `false` 时接受 `TOKEN` 或 `ADMIN_TOKEN`；自定义 `TOKEN` 必须在 URL 路径中显式携带，默认 `TOKEN=87654321` 时可省略。设为 `true` 时只接受已配置的 `ADMIN_TOKEN`。`GET /api/v2/favorite/list` 始终公开，无需 token。 |
 | LOCAL_DANMU_NOT_REQUIRE_ADMIN | 【可选】本地弹幕上传和删除是否无需 ADMIN 权限，默认为 `false`。普通 `TOKEN` 用户可查看已导入列表。设为 `false` 时仅 `ADMIN_TOKEN` 可上传和删除，非管理员点击“选择文件”或删除按钮会直接提示需要 ADMIN 权限；设为 `true` 时也允许普通 `TOKEN` 用户上传和删除。 |
 | RATE_LIMIT_MAX_REQUESTS    | 【可选】限流配置：1分钟内同一IP最大请求次数，默认为`3`，设置为`0`表示不限流       |
-| SOURCE_ORDER    | 【可选】源排序，用于按源对返回资源的排序（注意：先后顺序会影响自动匹配最终的返回），默认是`douban,360,renren,hanjutv`，表示douban数据排在最前，hanjutv数据排在最后，示例：`douban,renren`：只返回douban数据和renren数据，且douban数据靠前；当前可选择的源字段有 `360,vod,tmdb,douban,tencent,youku,iqiyi,imgo,bilibili,migu,sohu,leshi,xigua,maiduidui,aiyifan,hongguo,renren,hanjutv,dandan,bahamut,animeko,custom,local`。`local` 表示已上传的本地弹幕，例如 `local,douban,360` 会将本地弹幕搜索结果排在前面。       |
-| MERGE_SOURCE_PAIRS    | 【可选】源合并配置，配置后将对应源合并同时一起获取弹幕返回，默认为空，格式是`源字段&源字段&源字段`，示例：`dandan&bahamut&animeko,renren&hanjutv,renren`， 允许多组、允许同时存在、允许多源，允许填单源表示保留原结果，一组中第一个为主源其余为副源，副源往主源合并，主源如果没有结果会轮替下一个作为主源循环，目前允许合并的源字段有`tencent,youku,iqiyi,imgo,bilibili,migu,sohu,leshi,xigua,maiduidui,aiyifan,hongguo,renren,hanjutv,dandan,bahamut,animeko` |
+| SOURCE_ORDER    | 【可选】源排序，用于按源对返回资源的排序（注意：先后顺序会影响自动匹配最终的返回），默认是`douban,360,renren,hanjutv`，表示douban数据排在最前，hanjutv数据排在最后，示例：`douban,renren`：只返回douban数据和renren数据，且douban数据靠前；当前可选择的源字段有 `360,vod,tmdb,douban,tencent,youku,iqiyi,imgo,bilibili,migu,sohu,leshi,xigua,maiduidui,aiyifan,hongguo,renren,hanjutv,dandan,bahamut,animeko,lanerc,5dm,custom,local`。`local` 表示已上传的本地弹幕，例如 `local,douban,360` 会将本地弹幕搜索结果排在前面。       |
+| MERGE_SOURCE_PAIRS    | 【可选】源合并配置，配置后将对应源合并同时一起获取弹幕返回，默认为空，格式是`源字段&源字段&源字段`，示例：`dandan&bahamut&animeko,renren&hanjutv,renren`， 允许多组、允许同时存在、允许多源，允许填单源表示保留原结果，一组中第一个为主源其余为副源，副源往主源合并，主源如果没有结果会轮替下一个作为主源循环，目前允许合并的源字段有`tencent,youku,iqiyi,imgo,bilibili,migu,sohu,leshi,xigua,maiduidui,aiyifan,hongguo,renren,hanjutv,dandan,bahamut,animeko,lanerc,5dm` |
 | CUSTOM_MERGE_RULES | 【可选】合并映射表，用于自定义源合并行为，默认为空。<br>格式 1 (合并)：`副源剧名/S季数@来源 -> 主源剧名/S季数@来源 \| E副源集数>E主源集数`<br>格式 2 (阻断)：`副源剧名/S季数@来源 × 主源剧名/S季数@来源`<br>说明：`[/S季数]` 与 `[\|路由规则]` 为可选项，留空则交由程序判断。多个规则用分号隔开，多段路由用逗号分隔。<br>示例：<br>1. 常规合并：`天气之子@bilibili -> 天气之子@dandan`<br>2. 多集路由：`我推的孩子/S01@bahamut -> 我推的孩子/S03@dandan \| E25~E35>E25~E35`<br>3. 阻断合并：`辉夜大小姐想让我告白？～天才们的恋爱头脑战～(2020)@bilibili × 辉夜大小姐想让我告白～天才们的恋爱头脑战～ OVA(2021)【OVA】@dandan` |
 | OTHER_SERVER   | 【可选】兜底第三方弹幕服务器，不填默认为`https://api.danmu.icu`，其他可选：`https://fc.lyz05.cn`，`https://dmku.hls.one`，`https://se.678.ooo`，`https://danmu.56uxi.com`，`https://dm.lxlad.com`       |
 | CUSTOM_SOURCE_API_URL   | 【可选】自定义弹幕源API地址，默认为空，配置后还需在SOURCE_ORDER添加custom源       |
@@ -552,7 +553,7 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 | IQIYI_CONCURRENCY    | 【可选】iqiyi弹幕分片请求并发数，用于防止长视频整集弹幕一次性发起过多上游请求，不填默认为`100`，最高`200`       |
 | DANDANPLAY_ACCOUNT      | 【可选】弹弹play账号（dandan 源使用）。与密码同时填写后开启 [NipaPlay](https://github.com/AimesSoft/NipaPlay-Reload) 中转弹弹play辅助服务，使用 NipaPlay 获取弹幕与兜底，解决默认服务端无弹幕与更新缓慢的问题，并开启弹弹聚合弹幕实时拉取功能（实时拉取注意：需先开启对应源；指向的平台视频若已下架将无法获取；含巴哈姆特平台时需确保能够连通巴哈）       |
 | DANDANPLAY_PASSWORD      | 【可选】弹弹play密码（dandan 源使用），与账号同时填写后开启 [NipaPlay](https://github.com/AimesSoft/NipaPlay-Reload) 中转弹弹play辅助服务（UI 配置页提供连通性测试）       |
-| PLATFORM_ORDER    | 【可选】自动匹配优选平台，按顺序优先返回指定平台弹幕，默认为空，即返回第一个满足条件的平台，示例：`bilibili1,qq`，表示如果有b站的播放源，则优先返回b站的弹幕，否则就返回腾讯的弹幕，两者都没有，则返回第一个满足条件的平台，当配置合并平台的时候为指定期望的合并源；当前可选择的平台字段有 `qiyi, bilibili1, imgo, youku, qq, migu, sohu, leshi, xigua, maiduidui, aiyifan, hongguo, renren, hanjutv, dandan, bahamut, animeko, custom`  |
+| PLATFORM_ORDER    | 【可选】自动匹配优选平台，按顺序优先返回指定平台弹幕，默认为空，即返回第一个满足条件的平台，示例：`bilibili1,qq`，表示如果有b站的播放源，则优先返回b站的弹幕，否则就返回腾讯的弹幕，两者都没有，则返回第一个满足条件的平台，当配置合并平台的时候为指定期望的合并源；当前可选择的平台字段有 `qiyi, bilibili1, imgo, youku, qq, migu, sohu, leshi, xigua, maiduidui, aiyifan, hongguo, renren, hanjutv, dandan, bahamut, animeko, lanerc, 5dm, custom`  |
 | TITLE_PLATFORM_MAP | 【可选】只为指定剧优选来源，适用于该剧各季。例如 `宝珠->imgo;航海王->dandan&bilibili1`：播放《宝珠》优先芒果；若芒果缺第 2 集、腾讯有第 2 集，播放第 2 集时选腾讯，不会用芒果第 3 集代替。未配置的剧保持原有匹配和返回顺序。按播放器请求的完整剧名识别；启用 `TITLE_TO_CHINESE` 时仍按翻译前的剧名配置。缩短的搜索词、映射目标和搜索结果不会触发另一部剧的规则。若播放器使用别名，需要为该别名单独配置。系统设置的「匹配配置」可选择平台或已配置的合并组合。`/api/v2/match` 中季集映射指定的平台、请求的 `@平台` 优先于本表，本表优先于 `PLATFORM_ORDER`。搜索、分集、详情和 FongMi 优先展示该剧的指定来源；电影按实际链接选择首选来源。不会启用新源或强制合并。 |
 | TITLE_NOISE_FILTER    | 【可选】剧名杂音清理规则，按正则表达式清理搜索与匹配阶段的剧名杂音词（如`百花杀（真彩）`→`百花杀`），默认值如下，设为空值可禁用      |
 | ANIME_TITLE_SIMPLIFIED    | 【可选】是否在搜索时将繁体剧名标题自动转换为简体，适用于繁体标题搜索，默认值：false（不转换），可选值：`true`、`false`       |
@@ -580,9 +581,23 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 | GRADIENT_CHANCE    | 【可选】渐变色弹幕概率（`CONVERT_COLOR`为`color`时生效），单位百分比 0-100，默认 `0`（关闭），弹幕按此概率从渐变色带取色（随出现时间平滑流转）       |
 | GRADIENT_COLORS    | 【可选】渐变色带（`CONVERT_COLOR`为`color`时生效），可填皮肤名：`bilibili`（默认）/`sweet`/`cyber`/`sunset`/`ocean`/`mint`/`rainbow`，或十进制颜色值逗号分隔（至少 2 个）       |
 | LIKE_SWITCH    | 【可选】弹幕点赞数显示开关，默认为`true`（开启），开启后会在弹幕内容后显示点赞数标记，≥5 才显示，避免低赞干扰       |
+| DANMU_WATERMARK_TEXT    | 【可选】弹幕关键词水印，留空表示关闭，非空即启用。建议 2-60 个字符；水印会混入已有真实弹幕，并在字符间插入零宽字符，降低被固定关键词简单屏蔽的风险       |
+| DANMU_WATERMARK_SECRET    | 【可选】水印溯源签名密钥，建议至少 16 个字符、优先 32 个以上。用于生成资源与分钟级时间的 HMAC 溯源签名，不会以明文返回；留空时只显示可见水印，不生成溯源签名       |
+| DANMU_WATERMARK_INTERVAL    | 【可选】水印注入间隔（秒），默认 `300`，范围 `30-1800`，每次注入会加入少量随机抖动，避免水印位置完全固定       |
 | DANMU_OFFSET      | 【可选】弹幕时间偏移配置，用于解决弹幕与视频不同步的问题。格式：剧名:秒（全剧偏移）或 剧名/季:秒（整季偏移）或 剧名/季/集:秒（单集偏移），支持指定来源：剧名@来源:秒 或 剧名/季@来源1&来源2:秒（不指定来源则对所有来源生效），多条用逗号分隔。例如：`overlord/S01:90, re-zero/S02@bilibili:120, re-zero/S02/E03@dandan&bilibili:10`。正数表示弹幕延后（向右），负数表示弹幕提前（向左）。支持百分比模式，在路径/来源末尾添加 `%`，例如：`东方/S03/E02@tencent%:11`，按 `原时间 * (视频时长 + 偏移秒数) / 视频时长` 计算新的弹幕发送时间。       |
 | HONGGUO_MERGE_ALL_EPISODES | 【可选】红果短剧是否将所有集弹幕按集号合并为一集返回，默认为`false`。启用后每集弹幕时间会累加前面各集时长，搜索结果保留真实集数并在剧集列表中显示“全集（共 N 集）”；管理页获取全集前会再次确认，并通过分片请求降低长连接超时概率       |
-| DANMU_OUTPUT_FORMAT    | 【可选】弹幕输出格式，默认为`json`，可选值：`json`（JSON格式）、`xml`（XML格式）及所有`@dan-uni/dan-any`支持的输出格式，支持通过查询参数`?format=xml`或`?format=json`等覆盖此设置，优先级：查询参数 > 环境变量 > 默认值       |
+| DANMU_OUTPUT_FORMAT    | 【可选】弹幕输出格式，默认为`json`，可选值：`json`、`xml`、`ass`及所有 `dan-any` v3 支持的可导出格式，查询参数`?format=...`优先于环境变量       |
+| ASS_FONT_NAME | 【可选】ASS 字体，默认`Microsoft YaHei`，可选择常用字体预设或输入任意字体名，需播放器系统已安装；空值回退默认字体 |
+| ASS_FONT_SIZE | 【可选】ASS 字号，默认`40`，范围`12-96` |
+| ASS_BOLD | 【可选】ASS 粗体开关，默认`false` |
+| ASS_RESOLUTION | 【可选】ASS 画布分辨率，默认`1080p`，可选`720p`、`1080p`、`4k`；字号、描边、行距和边距按 1080p 基准自动等比缩放 |
+| ASS_OUTLINE | 【可选】ASS 字幕描边宽度，默认`2`，范围`0-10`，随分辨率等比缩放 |
+| ASS_LINE_GAP | 【可选】ASS 上下轨道间距，默认`2`，范围`0-20`，随分辨率等比缩放 |
+| ASS_SIDE_MARGIN | 【可选】ASS 左右留白，默认`2`，范围`0-20`，随分辨率等比缩放 |
+| ASS_OPACITY | 【可选】ASS 不透明度百分比，默认`100`，范围`0-100` |
+| ASS_DISPLAY_AREA | 【可选】ASS 滚动弹幕可用高度百分比，默认`40`，范围`10-100`，不影响底部弹幕贴底（底部保留按分辨率缩放的 60px 字幕安全边距） |
+| ASS_SCROLL_DURATION | 【可选】ASS 滚动弹幕时长，默认`10`秒，范围`1-30` |
+| ASS_STATIC_DURATION | 【可选】ASS 顶部/底部弹幕时长，默认`5`秒，范围`1-30` |
 | DANMU_PUSH_URL    | 【可选】弹幕推送地址，示例 `http://127.0.0.1:9978/action?do=refresh&type=danmaku&path=`       |
 | LOCAL_CACHE_ENABLED    | 【可选】Node/Docker 通用文件缓存开关，默认为 `true`，需已有 `.cache` 目录；设置 `false` 后不读取或写入通用文件缓存，包括收藏与定时计划；已配置 Upstash 时仍可持久化。不影响本地弹幕文件、Bangumi Data、内存缓存或 Redis。运行中开启时保存当前内存，不自动导入旧文件。       |
 | SEARCH_CACHE_MINUTES    | 【可选】搜索结果缓存时间（分钟），默认为`3`，避免短期内重复的不必要API请求，同时保证获取最新的结果列表，可根据需要调整：Vercel/Cloudflare建议`1-5`分钟，Docker可设置`5-30`分钟，设置为`0`表示不缓存       |
@@ -615,7 +630,7 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 
 ```plain
 # TITLE_NOISE_FILTER 默认值
-[（(\[［](?:臻彩|真彩|高清|标清|超清|国配|中配|日配|粤语|原声|台配|无修|未删减|完整版|日语版|国语版|英语版|中字|字幕|助听|原版)[\])）］]
+[（(\[［](?:臻彩|真彩|高清|标清|超清|无修|未删减|完整版|中字|字幕|助听|国配|中配|日配|粤配|港配|台配(?:版)?|台语|普通话|国语(?:版|配音)?|粤语(?:版|配音)?|日语(?:版|配音)|英语版|原声|原版)[\])）］]
 ```
 
 ```regex
@@ -684,6 +699,21 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 }
 ```
 
+### 弹幕水印与溯源
+
+设置 `DANMU_WATERMARK_TEXT` 后即启用水印，不需要额外的开关变量。服务端会在响应阶段把自定义关键词混入已有真实弹幕，并从约第 5 秒开始按 `DANMU_WATERMARK_INTERVAL`（默认 300 秒）间隔注入；缓存中仍保存原始弹幕，因此修改水印文字或间隔后无需清缓存即可生效。
+
+可见关键词会插入零宽字符，直接搜索完整关键词通常匹配不到；去掉零宽字符后仍是原文。配置 `DANMU_WATERMARK_SECRET` 后，水印尾部还会携带不可见的 HMAC 签名，记录部署标识、资源标识和分钟级时间，可用于追踪泄露来源。资源标识分别使用 `comment:<id>`、清洗后的播放地址、`<platform>:<清洗后的播放地址>` 或 `local:<本地资源key>`。
+
+可以用只读脚本校验返回结果：
+
+```shell
+curl -s 'http://127.0.0.1:9321/api/v2/comment/10001?token=87654321' > danmu.json
+npm run watermark:verify -- --secret '你的密钥' --resource 'comment:10001' --text '你的水印文字' --file danmu.json
+```
+
+脚本也支持从标准输入读取 JSON，或使用 `--url` 直接请求接口。注意：零宽字符只能提高简单关键词屏蔽的成本，无法阻止有能力归一化文本、重写弹幕或彻底代理接口的人；水印主要用于追溯泄露来源，不能替代鉴权和限流。
+
 ## 采集源及对应平台列表
 | 采集源      | 平台列表 |
 | ----------- | ----------- |
@@ -708,6 +738,8 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 | bahamut  | bahamut |
 | dandan   | [dandan](https://www.dandanplay.com/) |
 | animeko  | [animeko](https://github.com/open-ani/animeko) |
+| lanerc   | Lanerc |
+| 5dm      | [5dm](https://www.5dm.dev/) |
 | custom   | custom |
 | local    | 本地上传弹幕（无播放平台） |
 
@@ -768,6 +800,8 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 │   ├── sources/
 │   │   ├── aiyifan.js          # 爱壹帆源
 │   │   ├── animeko.js          # Animeko源
+│   │   ├── lanerc.js           # Lanerc源
+│   │   ├── 5dm.js              # 5dm源
 │   │   ├── bahamut.js          # 巴哈姆特源
 │   │   ├── base.js             # 弹幕源获取基类
 │   │   ├── bilibili.js         # b站源
@@ -815,6 +849,7 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 │       ├── ai-util.js          # AI相关处理工具
 │       ├── aiyifan-util.js     # 爱壹帆签名工具
 │       ├── animeko-util.js     # Animeko 镜像域名发布页解析与回退工具
+│       ├── lanerc-util.js      # Lanerc 签名、域名发现与加密响应工具
 │       ├── auto-match-mapping-util.js # 自动匹配映射规则解析与候选筛选工具
 │       ├── bangumi-data-util.js # Bangumi Data管理工具
 │       ├── cache-util.js       # 缓存数据处理工具
@@ -827,6 +862,7 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 │       ├── favorite-schedule-util.js # 定时刷新的校验、时间计算与调度工具
 │       ├── favorite-util.js    # 永久收藏缓存的匹配、增删、刷新及序列化工具
 │       ├── hanjutv-util.js     # 韩剧tv加解密工具
+│       ├── http-shared-ssrf.js # 弹幕地址公网校验（Node 与 Forward 共用，拒绝环回/内网/保留网段）
 │       ├── http-util.js        # 请求工具
 │       ├── imdb-util.js        # IMDB API请求工具
 │       ├── local-redis-util.js # 本地redis工具
@@ -838,6 +874,7 @@ API 支持返回 Bilibili 标准 XML 格式的弹幕数据，通过查询参数 
 │       ├── nipaplay-util.js    # NipaPlay 中转弹弹play服务端工具
 │       ├── offset-util.js      # 弹幕偏移工具
 │       ├── pipeline-trace.js   # 请求级追踪与接口详情记录
+│       ├── proxy-server-util.js # 5321 本地代理服务（目标公网校验与正向代理中转）
 │       ├── redis-util.js       # redis工具
 │       ├── remote-title-mapping-util.js # 远程剧名映射下载、缓存与定时刷新工具
 │       ├── server-listen-util.js # IPv4/IPv6 双栈监听与 IPv4 回退工具

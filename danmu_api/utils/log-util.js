@@ -1,10 +1,15 @@
 import { globals } from '../configs/globals.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { maskCredentialParams } from './pipeline-trace.js';
+
+const probeObservation = new AsyncLocalStorage();
 
 // =====================
 // 日志记录工具
 // =====================
 
 export function log(level, ...args) {
+  if (level === 'error') recordProbeFailure();
   // 根据日志级别决定是否输出
   const levels = { error: 0, warn: 1, info: 2 };
   const currentLevelValue = levels[globals.logLevel] !== undefined ? levels[globals.logLevel] : 1;
@@ -24,7 +29,10 @@ export function log(level, ...args) {
     }
   });
 
-  const message = processedArgs
+  // 日志会经 /api/logs 与日志页展示，链接查询串中的凭据类参数在写入前遮罩
+  const maskedArgs = processedArgs.map(arg => (typeof arg === 'string' ? maskUrlCredentialsInText(arg) : arg));
+
+  const message = maskedArgs
     .map((arg) => (typeof arg === "object" ? JSON.stringify(arg) : arg))
     .join(" ");
 
@@ -35,7 +43,13 @@ export function log(level, ...args) {
 
   globals.logBuffer.push({ timestamp, level, message });
   if (globals.logBuffer.length > globals.MAX_LOGS) globals.logBuffer.shift();
-  console[level](...processedArgs);
+  console[level](...maskedArgs);
+}
+
+// 遮蔽文本中 http(s) 链接查询串里的凭据类参数，与接口详情遮罩同口径
+function maskUrlCredentialsInText(text) {
+  if (typeof text !== 'string') return text;
+  return text.replace(/https?:(?:\/\/)?[^\s"\\]+/gi, match => maskCredentialParams(match));
 }
 
 // 隐藏敏感信息的辅助函数
@@ -72,4 +86,69 @@ export function formatLogMessage(message) {
   } catch {
     return message;
   }
+}
+
+export function recordProbeFailure() {
+  const observation = probeObservation.getStore();
+  if (observation) observation.failed++;
+}
+
+export function recordProbeIncomplete() {
+  const observation = probeObservation.getStore();
+  if (observation) observation.incomplete++;
+}
+
+export async function observeProbeHttp(operation) {
+  const observation = probeObservation.getStore();
+  if (!observation) return operation();
+  try {
+    const result = await operation();
+    if (result && result.status >= 200 && result.status < 300) observation.completed++;
+    else observation.failed++;
+    return result;
+  } catch (error) {
+    observation.failed++;
+    throw error;
+  }
+}
+
+export async function probeCommentResponse(operation) {
+  const observation = { completed: 0, failed: 0, incomplete: 0 };
+  return probeObservation.run(observation, async () => {
+    try {
+      const response = await operation();
+      const body = await response.json();
+      if (!response.ok || !Array.isArray(body.comments)) return 'unknown';
+      if (body.comments.length) return 'available';
+      return observation.completed > 0 && observation.failed === 0 && observation.incomplete === 0
+        ? 'empty' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  });
+}
+
+export async function probeRecoveryCandidates(candidates, probe, { now = Date.now, limit = 3, budgetMs = 10000 } = {}) {
+  const started = now();
+  const outcomes = new Map();
+  const diagnostics = [];
+  let attempts = 0;
+  let unknown = null;
+  for (const candidate of candidates) {
+    const key = candidate.resEpisode.url || String(candidate.resEpisode.episodeId);
+    let status = outcomes.get(key);
+    if (!status) {
+      if (attempts >= limit || now() - started >= budgetMs) status = 'unknown';
+      else {
+        attempts++;
+        try { status = await probe(candidate); } catch { status = 'unknown'; }
+        if (!['available', 'empty', 'unknown'].includes(status)) status = 'unknown';
+      }
+      outcomes.set(key, status);
+    }
+    diagnostics.push({ animeId: candidate.resAnime.animeId, episodeId: candidate.resEpisode.episodeId, status });
+    if (status === 'available') return { selected: candidate, diagnostics };
+    if (status === 'unknown' && !unknown) unknown = candidate;
+  }
+  return { selected: unknown, diagnostics };
 }

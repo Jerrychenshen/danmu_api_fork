@@ -7,7 +7,7 @@ import { hexToInt } from "../utils/danmu-util.js";
 import { generateValidStartDate, time_to_second } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { decrypt } from "../utils/migu-util.js";
-import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, withDubVersionLabel, formatDubVersionTitle } from "../utils/common-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 
 // =====================
@@ -233,10 +233,14 @@ class MiguSource extends BaseSource {
           }
 
           if (links.length > 0) {
+            // 豆瓣链路的条目用首集标题补配音版本标注，使条目可辨识版本
+            const displayTitle = anime.fromDouban
+              ? withDubVersionLabel(anime.name || anime.title, eps[0]?.name)
+              : anime.name || anime.title;
             let transformedAnime = {
               animeId: convertToAsciiSum(anime.epsId ?? eps[0]?.pID),
               bangumiId: String(anime.epsId ?? eps[0]?.pID),
-              animeTitle: `${anime.name || anime.title}(${anime.year})【${anime.type}】from migu`,
+              animeTitle: `${formatDubVersionTitle(displayTitle)}(${anime.year})【${anime.type}】from migu`,
               type: anime.type,
               typeDescription: anime.type,
               imageUrl: anime.img ?? anime.imageUrl,
@@ -379,6 +383,14 @@ class MiguSource extends BaseSource {
       log("error", "[migu] 请求分片弹幕失败:", error);
       return []; // 返回空数组而不是抛出错误，保持与getEpisodeDanmu一致的行为
     }
+  }
+
+  buildDanAnyPayload(comments) {
+    return {
+      adapterId: 'dan_any.adapter.migu-json',
+      payload: { code: 200, body: { result: comments } },
+      options: { platformTag: 'migu', extractLikes: true, preserveGradient: true },
+    };
   }
 
   formatComments(comments) {

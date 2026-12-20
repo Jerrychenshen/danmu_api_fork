@@ -6,12 +6,14 @@ dotenv.config();
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { extractTitleSeasonEpisode, buildSearchAnimeUrl, matchSeason, matchAniAndEp, fallbackMatchAniAndEp, filterSameEpisodeTitle, buildBangumiData, resolveEpisodeCount, applyEpisodeTitleFilter, filterEpisodesByTitle, withAvailableEpisodeCount, buildMatchScoring } from '../../apis/dandan-api.js';
-import { getSearchCache, setSearchCache } from '../../utils/cache-util.js';
+import { extractTitleSeasonEpisode, buildSearchAnimeUrl, matchSeason, matchAniAndEp, fallbackMatchAniAndEp, resolveTitlePreference, filterSameEpisodeTitle, buildBangumiData, resolveEpisodeCount, applyEpisodeTitleFilter, filterEpisodesByTitle, withAvailableEpisodeCount, buildMatchScoring, getComment, getCommentByUrl, getSegmentComment } from '../../apis/dandan-api.js';
+import { getSearchCache, setSearchCache, addEpisode } from '../../utils/cache-util.js';
 import { addFavorite, removeFavorite, saveFavorites } from '../../utils/favorite-util.js';
 import { Globals, globals } from '../../configs/globals.js';
 import { normalizeTitleForMatch } from '../../utils/common-util.js';
-import { urlPrefix } from '../helpers/context.js';
+import { getSourceByKey } from '../../sources/registry.js';
+import { urlPrefix, withMockFetch } from '../helpers/context.js';
+import { Segment } from '../../models/dandan-model.js';
 
 test('buildSearchAnimeUrl should preserve special characters in keyword', async () => {
     const searchUrl = buildSearchAnimeUrl(`${urlPrefix}/api/v2/match`, 'Love & Death', 1, 2);
@@ -22,6 +24,11 @@ test('buildSearchAnimeUrl should preserve special characters in keyword', async 
     assert.equal(searchUrl.searchParams.get('episode'), '2');
     assert.equal(searchUrl.searchParams.has(' Death'), false);
   });
+test('buildSearchAnimeUrl preserves season zero', () => {
+  const searchUrl = buildSearchAnimeUrl(`${urlPrefix}/api/v2/match`, '进击的巨人', 0, 1);
+  assert.equal(searchUrl.searchParams.get('season'), '0');
+  assert.equal(searchUrl.searchParams.get('episode'), '1');
+});
 test('buildSearchAnimeUrl should derive /search/anime from /search/episodes requests', async () => {
     const searchUrl = buildSearchAnimeUrl(`${urlPrefix}/api/v2/search/episodes?anime=Love%20%26%20Death&episode=2`, 'Love & Death');
 
@@ -50,6 +57,16 @@ test('PARSE TitleSeasonEpisode', async () => {
 
     ({title, season, episode} = await extractTitleSeasonEpisode("宇宙Marry Me? S02E08"));
     assert(title === "宇宙Marry Me?" && season == 2 && episode == 8, `Expected title === "宇宙Marry Me?" && season == 2 && episode == 8, but got ${title} ${season} ${episode}`);
+
+    let year;
+    ({title, season, episode, year} = await extractTitleSeasonEpisode("D:/Media/繁花/Season 01/繁花 - S01E08 - 夜东京.mkv"));
+    assert(title === "繁花" && season == 1 && episode == 8 && year === undefined, `Expected path parsing to use the file name only`);
+
+    ({title, season, episode} = await extractTitleSeasonEpisode("进击的巨人 - S00E01 - 伊尔泽的笔记.mkv"));
+    assert(title === "进击的巨人" && season === 0 && episode === 1, `Expected S00E01 special parsing`);
+
+    ({title, season, episode} = await extractTitleSeasonEpisode("进击的巨人 S0E02"));
+    assert(title === "进击的巨人" && season === 0 && episode === 2, `Expected S0E02 special parsing`);
   });
 test('season matching unifies traditional and simplified titles', () => {
   const queryTitle = '无职转生 ～到了异世界就拿出真本事～';
@@ -71,6 +88,19 @@ test('season matching unifies traditional and simplified titles', () => {
   // 归一化不得把不同作品视为同一作品
   assert.equal(normalizeTitleForMatch('无职英雄 技能什么的毫无用处').includes(normalizeTitleForMatch(queryTitle)), false);
   assert.equal(matchSeason({ animeTitle: '无职英雄 技能什么的毫无用处(2025)', source: 'dandan' }, queryTitle, 3), false);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人 OVA(2013)【OVA】from dandan', source: 'dandan' }, '进击的巨人', 0), true);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人(2013)【OVA】from dandan', source: 'dandan' }, '进击的巨人', 0), true);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人(2013)【OVA】from dandan', source: 'dandan' }, '进击的巨人 OVA', 0), true);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人(2013)【OVA】from dandan', source: 'dandan' }, '进击的巨人', 1), false);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人 OVA 2', source: 'dandan' }, '进击的巨人', 0), true);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人(2013)【TV】from dandan', source: 'dandan' }, '进击的巨人', 0), false);
+  assert.equal(matchSeason({ animeTitle: '进击的巨人 外传 OVA(2013)【OVA】from dandan', source: 'dandan' }, '进击的巨人', 0), false);
+  assert.equal(matchSeason({ animeTitle: 'Show OVA(2013)【OVA】from dandan', source: 'dandan' }, 'Show', 0), true);
+  assert.equal(matchSeason({ animeTitle: 'The Girl from Ipanema(2020)【TV】from tencent', source: 'tencent' }, 'The Girl from Ipanema', 1), true,
+    '标题正文中的 from 不能被当成来源后缀删除');
+  assert.equal(matchSeason({ animeTitle: 'Man from Atlantis(1977)【TV】from tencent', source: 'tencent' }, 'Man from Atlantis', 1), true);
+  assert.equal(matchSeason({ animeTitle: '86(2021)【TV】from tencent', source: 'tencent' }, '86', 1), true,
+    '纯数字作品名不能被当成季号');
 });
 test('movie matching unifies traditional and simplified titles', async () => {
   Globals.init({ LOG_LEVEL: 'error' });
@@ -103,6 +133,51 @@ test('movie matching unifies traditional and simplified titles', async () => {
   // 不同作品与续作编号仍视为不同作品
   assert.equal(await matchMovie([different], '某电影'), null);
   assert.equal(await matchMovie([sequel], '某电影'), null);
+});
+test('S00 matching only accepts explicit special candidates', async () => {
+  Globals.init({ LOG_LEVEL: 'error', REMEMBER_LAST_SELECT: 'false' });
+  const buildAnime = (animeId, animeTitle, episodeCount = 1) => ({
+    animeId,
+    bangumiId: String(animeId),
+    animeTitle,
+    aliases: [],
+    source: 'tencent',
+    links: Array.from({ length: episodeCount }, (_, index) => ({
+      id: animeId * 10 + index + 1,
+      title: `【qq】第${index + 1}集`,
+      url: `test-${animeId}-${index + 1}`,
+    })),
+  });
+  const normal = buildAnime(4101, '进击的巨人(2013)【TV】from tencent', 25);
+  const special = buildAnime(4102, '进击的巨人 OVA(2013)【OVA】from tencent');
+  const detailStore = new Map([[normal.animeId, normal], [special.animeId, special]]);
+
+  const result = await matchAniAndEp(0, 1, null, { animes: [normal, special] }, '进击的巨人', null, null, null, null, detailStore);
+  assert.equal(result.resAnime?.animeId, special.animeId);
+  assert.equal(result.resEpisode?.episodeId, special.links[0].id);
+
+  const noSpecial = await matchAniAndEp(0, 1, null, { animes: [normal] }, '进击的巨人', null, null, null, null, detailStore);
+  assert.equal(noSpecial.resAnime, null);
+
+  const fallbackSpecial = await fallbackMatchAniAndEp({ animes: [normal, special] }, null, 0, 1, null, '进击的巨人', null, null, null, detailStore);
+  assert.equal(fallbackSpecial.resAnime?.animeId, special.animeId, 'fallback 也必须只接受特别篇');
+
+  const fallbackNormal = await fallbackMatchAniAndEp({ animes: [normal] }, null, 0, 1, null, '进击的巨人', null, null, null, detailStore);
+  assert.equal(fallbackNormal.resAnime, null, 'fallback 不能用普通第一季冒充 S00');
+});
+test('S00 title preference remains season scoped', () => {
+  Globals.init({ LOG_LEVEL: 'error', TITLE_PLATFORM_MAP: '' });
+  const previous = globals.titlePlatformMap;
+  globals.titlePlatformMap = new Map([['进击的巨人', 'qq']]);
+  try {
+    const preference = resolveTitlePreference('进击的巨人', '进击的巨人', 0, { episodeList: true });
+    assert.equal(preference?.matches({ animeTitle: '进击的巨人(2013)【TV】from qq', aliases: [] }), false);
+    assert.equal(preference?.matches({ animeTitle: '进击的巨人 第二季(2017)【TV】from qq', aliases: [] }), false);
+    assert.equal(preference?.matches({ animeTitle: '进击的巨人(2013)【OVA】from qq', aliases: [] }), true);
+    assert.equal(preference?.matches({ animeTitle: '进击的巨人 OVA(2013)【OVA】from qq', aliases: [] }), true);
+  } finally {
+    globals.titlePlatformMap = previous;
+  }
 });
 test('fallback matching prefers the candidate of the target season', async () => {
   Globals.init({ LOG_LEVEL: 'error' });
@@ -408,9 +483,28 @@ test('buildMatchScoring 选中项与同分候选并列时标注顺序优先', ()
   const { rows } = buildMatchScoring(attempts, { animeTitle: '钢铁侠2(2010)【外语电影】from tencent', animeId: 1001, source: 'tencent' });
   const selected = rows.find(row => row.结果 === '选中');
   assert.match(selected.结果说明, /同分候选并列，按候选顺序优先/, '同分并列时说明选中依据');
-  assert.equal(selected.尝试.includes('qq'), true);
+  assert.equal(selected.平台尝试.includes('qq'), true);
   // 未选中项不带并列说明
   assert.doesNotMatch(rows.find(row => row.结果 === '未选中').结果说明, /同分候选并列/);
+});
+
+test('buildMatchScoring 跨季顺延候选按最终结果标记选中且不作为淘汰说明', () => {
+  const attempts = [{
+    platform: 'qq',
+    selected: true,
+    candidates: [
+      { title: '某测试动画 第二季(2024)【TV】from tencent', animeId: 3002, source: 'tencent', episodeTitle: '第2集', score: 1, stage: '跨季顺延命中', detail: '第 1 季第 14 集顺延到候选剧集' },
+      { title: '某测试动画 第三季(2026)【TV】from tencent', animeId: 3003, source: 'tencent', episodeTitle: '第5集', score: 1, stage: '跨季顺延命中', detail: '第 1 季第 43 集顺延到候选剧集' },
+    ],
+  }];
+  const { rows, counts } = buildMatchScoring(attempts, { animeTitle: '某测试动画 第二季(2024)【TV】from tencent', animeId: 3002, source: 'tencent' });
+  const spilloverRows = rows.filter(row => row.结果 === '选中' || row.结果 === '未选中');
+  assert.equal(spilloverRows.length, 2, '两条顺延命中候选各占一行并标记采用结果');
+  assert.equal(spilloverRows.find(row => row.结果 === '选中').候选, '某测试动画 第二季(2024)【TV】from tencent');
+  // 顺延命中是候选来源而非淘汰原因，说明里不应再带偏好组淘汰前缀
+  assert.doesNotMatch(spilloverRows[0].结果说明, /淘汰/);
+  assert.match(spilloverRows[0].结果说明, /顺延到候选剧集/);
+  assert.equal(counts.跨季顺延命中, 2);
 });
 
 test('buildMatchScoring 跨源同标题候选只标记实际选中的一条', () => {
@@ -451,17 +545,17 @@ test('buildMatchScoring 按轮次列出未评分候选与评分候选', () => {
   // 每一轮尝试独立成行，同一候选在不同偏好组的重复参与可辨识
   const rejected = rows.filter(row => row.结果 === '标题未命中');
   assert.equal(rejected.length, 2);
-  assert.deepEqual(rejected.map(row => row.尝试), ['第 1 轮 · qq', '第 2 轮 · bilibili、animeko']);
+  assert.deepEqual(rejected.map(row => row.平台尝试), ['第 1 轮 · qq', '第 2 轮 · bilibili、animeko']);
   assert.match(rejected[0].结果说明, /qq 偏好组下淘汰/);
   assert.equal(counts.标题未命中, 2);
   assert.equal(counts.无分集, 1);
   // 评分候选按轮次展开并按分数降序
   const scored = rows.filter(row => row.结果 === '选中' || row.结果 === '未选中');
   assert.equal(scored.length, 2);
-  assert.equal(scored[0].尝试, '第 1 轮 · qq');
-  assert.equal(scored[1].尝试, '第 2 轮 · bilibili、animeko');
+  assert.equal(scored[0].平台尝试, '第 1 轮 · qq');
+  assert.equal(scored[1].平台尝试, '第 2 轮 · bilibili、animeko');
   assert.equal(scored.filter(row => row.结果 === '选中').length, 1, '只有实际命中的偏好组标记选中');
-  assert.equal(scored.find(row => row.结果 === '选中').尝试, '第 2 轮 · bilibili、animeko');
+  assert.equal(scored.find(row => row.结果 === '选中').平台尝试, '第 2 轮 · bilibili、animeko');
 });
 
 test('matchAniAndEp 电影模式记录平台不匹配的候选', async () => {
@@ -524,4 +618,208 @@ test('matchAniAndEp 剧集模式记录无匹配集数的候选', async () => {
   const candidate = result.candidates.find(item => item.stage === '无匹配集数');
   assert.ok(candidate, '无匹配集数的候选应带阶段出现');
   assert.equal(candidate.detail, '');
+});
+
+test('getComment 合并弹幕标签使用平台标识', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+
+  const pairs = [
+    { key: 'bilibili', platform: 'bilibili1', time: 1 },
+    { key: 'tencent', platform: 'qq', time: 2 },
+    { key: 'iqiyi', platform: 'qiyi', time: 3 },
+    { key: 'migu', platform: 'migu', time: 4 },
+  ];
+  for (const { key, time } of pairs) {
+    const source = getSourceByKey(key);
+    const originalDanmu = source.getEpisodeDanmu;
+    const originalFormat = source.formatComments;
+    t.after(() => {
+      source.getEpisodeDanmu = originalDanmu;
+      source.formatComments = originalFormat;
+    });
+    source.getEpisodeDanmu = async () => [{ content: key }];
+    source.formatComments = () => [{ p: `${time},1,16777215`, m: `${key}弹幕` }];
+  }
+
+  const mergedUrl = pairs.map(({ key }) => `${key}:ID_${key}`).join('$$$');
+  const episode = addEpisode(mergedUrl, '【bilibili1＆qq＆qiyi＆migu】 平台标签测试');
+  const response = await getComment(`/api/v2/comment/${episode.id}`, 'json', false);
+  const body = await response.json();
+
+  assert.deepEqual(body.comments.map(item => item.p.split(',')[3]), pairs.map(({ platform }) => `[${platform}]`));
+});
+
+test('getComment 合并弹幕标签保留韩剧TV显示标签', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+
+  const hanjutv = getSourceByKey('hanjutv');
+  const migu = getSourceByKey('migu');
+  const originals = [
+    [hanjutv, 'getEpisodeDanmu', hanjutv.getEpisodeDanmu],
+    [hanjutv, 'formatComments', hanjutv.formatComments],
+    [migu, 'getEpisodeDanmu', migu.getEpisodeDanmu],
+    [migu, 'formatComments', migu.formatComments],
+  ];
+  t.after(() => originals.forEach(([source, method, original]) => { source[method] = original; }));
+  hanjutv.getEpisodeDanmu = async () => [{ content: '韩剧弹幕' }];
+  hanjutv.formatComments = () => [{ p: '1,1,16777215', m: '韩剧弹幕' }];
+  migu.getEpisodeDanmu = async () => [{ content: '咪咕弹幕' }];
+  migu.formatComments = () => [{ p: '2,1,16777215', m: '咪咕弹幕' }];
+
+  const episode = addEpisode('hanjutv:tv:123$$$migu:ID_MIGU', '【极速版＆migu】 显示标签测试');
+  const response = await getComment(`/api/v2/comment/${episode.id}`, 'json', false);
+  const body = await response.json();
+
+  assert.deepEqual(body.comments.map(item => item.p.split(',')[3]), ['[极速版]', '[migu]']);
+});
+test('getCommentByUrl 拒绝缺 // 或反斜杠写法的内网地址', async () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.commentCache = new Map();
+  let fetches = 0;
+  const countFetch = async () => { fetches += 1; return new Response('{}', { status: 200 }); };
+  const rejectedUrls = [
+    'https:127.0.0.1/x?.qq.com',
+    'http:/127.0.0.1/x?.qq.com',
+    String.raw`http:\127.0.0.1\x?.qq.com`,
+    'http://intranet/.qq.com',
+    'http://kubernetes.default.svc/x?.qq.com',
+    'https://v.qq.com/x$$$https:127.0.0.1/y?.qq.com',
+    'https://example.com/x$$$tencent:http://127.0.0.1:9321/y?.qq.com',
+    'https://example.com/x$$$tencent:http://127.0.0.1:9321/y@30',
+    'https://example.com/x$$$tencent:http://127.0.0.1:9321/y@%30',
+  ];
+  await withMockFetch(countFetch, async () => {
+    for (const url of rejectedUrls) {
+      const response = await getCommentByUrl(url, 'json', false);
+      assert.equal(response.status, 400, `${url} 应被拒绝`);
+      const body = await response.json();
+      assert.equal(body.errorMessage, 'URL must point to a public host');
+    }
+  });
+  assert.equal(fetches, 0, '拒绝的地址不应产生出网请求');
+});
+
+test('getSegmentComment 按 URL 解析拒绝内网分段地址，custom/local 纯 ID 放行', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.commentCache = new Map();
+  let fetches = 0;
+  const countFetch = async () => { fetches += 1; return new Response('{}', { status: 200 }); };
+  await withMockFetch(countFetch, async () => {
+    for (const url of ['http:/127.0.0.1/x', 'http://intranet/x', 'http://kubernetes.default.svc/api']) {
+      const segment = Segment.fromJson({ type: 'qq', segment_start: 0, segment_end: 30000, url });
+      const response = await getSegmentComment(segment, 'json');
+      assert.equal(response.status, 400, `${url} 应被拒绝`);
+      const body = await response.json();
+      assert.equal(body.errorMessage, 'URL must point to a public host');
+    }
+  });
+  assert.equal(fetches, 0, '拒绝的地址不应产生出网请求');
+
+  const custom = getSourceByKey('custom');
+  const local = getSourceByKey('local');
+  t.mock.method(custom, 'getEpisodeSegmentDanmu', async () => [{ p: '1,1,16777215', m: 'custom 弹幕' }]);
+  t.mock.method(local, 'getEpisodeSegmentDanmu', async () => [{ p: '2,1,16777215', m: 'local 弹幕' }]);
+  for (const [type, marker] of [['custom', 'custom 弹幕'], ['local', 'local 弹幕']]) {
+    const segment = Segment.fromJson({ type, segment_start: 0, segment_end: 30000, url: '12345' });
+    const response = await getSegmentComment(segment, 'json');
+    assert.equal(response.status, 200, `${type} 纯 ID 不应被 SSRF 校验拦截`);
+    const body = await response.json();
+    assert.equal(body.success, true);
+    assert.equal(body.count, 1, `${type} 分片弹幕应正常返回`);
+    assert.equal(body.comments[0].m, marker);
+  }
+});
+
+test('getComment 拒绝合并串中指向内网的 source:realId 目标', async () => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+  const requested = [];
+  const recordFetch = async (url) => { requested.push(String(url)); return new Response('{}', { status: 200 }); };
+  await withMockFetch(recordFetch, async () => {
+    for (const target of [
+      'https://example.com/x$$$tencent:http://127.0.0.1:9321/private',
+      'https://example.com/x$$$tencent:http://intranet/private',
+      'https://example.com/x$$$tencent:http:127.0.0.1/private',
+      'https://example.com/x$$$tencent:http://127.0.0.1:9321/private@30',
+      'https://example.com/x$$$tencent:http://127.0.0.1:9321/private@-20',
+      'https://example.com/x$$$tencent:http://127.0.0.1:9321/private@%30',
+    ]) {
+      const episode = addEpisode(target, '合并串内网目标');
+      const response = await getComment(`/api/v2/comment/${episode.id}`, 'json', false);
+      assert.equal(response.status, 400, `${target} 应被拒绝`);
+      const body = await response.json();
+      assert.equal(body.errorMessage, 'URL must point to a public host');
+    }
+  });
+  assert.deepStrictEqual(
+    requested.filter(url => /^https?:/i.test(url)),
+    [],
+    '拒绝的合并串不应产生出网请求'
+  );
+});
+
+test('getComment 合并串中的公网 source:realId 与偏移正常放行', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.animes = [];
+  Globals.episodeIds = [];
+  Globals.episodeNum = 10001;
+  Globals.commentCache = new Map();
+  const tencent = getSourceByKey('tencent');
+  const youku = getSourceByKey('youku');
+  const originalTencentDanmu = tencent.getEpisodeDanmu;
+  const originalTencentFormat = tencent.formatComments;
+  const originalYoukuDanmu = youku.getEpisodeDanmu;
+  const originalYoukuFormat = youku.formatComments;
+  t.after(() => {
+    tencent.getEpisodeDanmu = originalTencentDanmu;
+    tencent.formatComments = originalTencentFormat;
+    youku.getEpisodeDanmu = originalYoukuDanmu;
+    youku.formatComments = originalYoukuFormat;
+  });
+  const ids = [];
+  tencent.getEpisodeDanmu = async (id) => { ids.push(`tencent:${id}`); return [{ content: 'tencent' }]; };
+  tencent.formatComments = () => [{ p: '1.00,1,16777215', m: '腾讯弹幕' }];
+  youku.getEpisodeDanmu = async (id) => { ids.push(`youku:${id}`); return [{ content: 'youku' }]; };
+  youku.formatComments = () => [{ p: '2.00,1,16777215', m: '优酷弹幕' }];
+
+  const episode = addEpisode(
+    'tencent:https://example.com/a@30$$$youku:https://example.com/b@-5',
+    '合并串公网目标'
+  );
+  const response = await getComment(`/api/v2/comment/${episode.id}`, 'json', false);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.comments.length, 2, '公网 source:realId 应正常获取并合并弹幕');
+  assert.ok(body.comments.some(item => item.m === '腾讯弹幕'));
+  assert.ok(body.comments.some(item => item.m === '优酷弹幕'));
+  assert.deepStrictEqual(ids, ['tencent:https://example.com/a', 'youku:https://example.com/b'], 'realId 偏移应剥离后传给源');
+});
+
+test('getSegmentComment 公网分段地址正常放行', async (t) => {
+  Globals.init({ LOG_LEVEL: 'error' });
+  Globals.commentCache = new Map();
+  const tencent = getSourceByKey('tencent');
+  const received = [];
+  t.mock.method(tencent, 'getSegmentComments', async (segment) => {
+    received.push(segment.url);
+    return [{ p: '1.00,1,16777215', m: '分段弹幕' }];
+  });
+  const segment = Segment.fromJson({ type: 'qq', segment_start: 0, segment_end: 30000, url: 'https://example.com/seg@30' });
+  const response = await getSegmentComment(segment, 'json');
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.success, true);
+  assert.equal(body.count, 1);
+  assert.deepStrictEqual(received, ['https://example.com/seg@30'], '公网分段地址应传递给源处理器');
 });

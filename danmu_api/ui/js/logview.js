@@ -88,18 +88,20 @@ function renderLogs() {
             lastCategory = category;
         }
         
-        let highlightedMessage = log.message;
-        
-        // 行首连续标签高亮 (需双重转义)
-        const prefixMatch = log.message.match(/^(?:\\s*\\[[^\\]]+\\])+/);
+        // 消息先转义再高亮行首标签：日志含搜索词、标题等外部输入，原文中的 HTML 不得作为标签解析
+        const escapedMessage = escapeHtml(log.message);
+        let highlightedMessage = escapedMessage;
+
+        // 行首连续标签高亮
+        const prefixMatch = escapedMessage.match(/^(?:\\s*\\[[^\\]]+\\])+/);
         if (prefixMatch) {
             const prefix = prefixMatch[0];
-            const rest = log.message.slice(prefix.length);
+            const rest = escapedMessage.slice(prefix.length);
             const coloredPrefix = prefix.replace(/\\[([^\\]]+)\\]/g, '<span class="log-tag">[$1]</span>');
             highlightedMessage = coloredPrefix + rest;
         }
         
-        return \`<div class="log-entry \${log.type}" data-category="\${category}">[\${log.timestamp}] \${highlightedMessage}</div>\`;
+        return \`<div class="log-entry \${escapeHtml(log.type)}" data-category="\${escapeHtml(category)}">[\${escapeHtml(log.timestamp)}] \${highlightedMessage}</div>\`;
     }).join('');
     applyLogFilter();
     container.scrollTop = container.scrollHeight;
@@ -130,7 +132,7 @@ function createFilterContainer() {
 const tagGroupOrder = [
     ['system', 'ai'],
     ['cache', 'merge'],
-    ['360kan', 'aiyifan', 'animeko', 'bahamut', 'bilibili', 'custom', 'dandan', 'douban', 'hanjutv', 'hongguo', 'iqiyi', 'leshi', 'local', 'maiduidui', 'mango', 'migu', 'other', 'renren', 'sohu', 'tencent', 'tmdb', 'vod', 'xigua', 'youku'],
+    ['360kan', '5dm', 'aiyifan', 'animeko', 'bahamut', 'bilibili', 'custom', 'dandan', 'douban', 'hanjutv', 'hongguo', 'iqiyi', 'lanerc', 'leshi', 'local', 'maiduidui', 'mango', 'migu', 'other', 'renren', 'sohu', 'tencent', 'tmdb', 'vod', 'xigua', 'youku'],
 ];
 const tagOrderMap = {};
 tagGroupOrder.forEach((group, gi) => group.forEach((tag, ti) => tagOrderMap[tag] = gi * 1000 + ti));
